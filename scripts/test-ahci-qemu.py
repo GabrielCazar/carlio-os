@@ -138,7 +138,7 @@ def main() -> int:
         drive = f"file={args.disk_image.resolve()},format=qcow2,if=ide,index=0,snapshot=on"
         qemu[7:7] = ["-drive", drive]
     elif disk:
-        drive = f"file={disk.name},format=raw,if=ide,index=0,snapshot=on"
+        drive = f"file={disk.name},format=raw,if=ide,index=0"
         qemu[7:7] = ["-drive", drive]
     process = subprocess.Popen(qemu, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, bufsize=0,
@@ -163,6 +163,14 @@ def main() -> int:
     def has_complete_marker(marker: bytes) -> bool:
         return any(line.endswith(b"\n") and marker in line
                    for line in serial.splitlines(keepends=True))
+
+    def failed() -> bool:
+        return (
+            has_complete_marker(b"AHCI: teste falhou:")
+            or has_complete_marker(b"Hermione: teste falhou:")
+            or has_complete_marker(b"VFS CPL3: teste de montagem falhou")
+            or (not args.without_disk and not diagnostic and "AHCI indisponível:".encode() in serial)
+        )
 
     try:
         while time.monotonic() < deadline:
@@ -234,14 +242,9 @@ def main() -> int:
                             b"Digite 'ajuda' para ver os comandos.\r\n" in serial):
                         passed = True
                         return 0
-                    if (has_complete_marker(b"AHCI: teste falhou:")
-                            or (not args.without_disk and not diagnostic and "AHCI indisponível:".encode() in serial)):
-                        break
                 else:
                     errors.extend(chunk)
-            if (has_complete_marker(b"AHCI: teste falhou:")
-                    or (not args.without_disk and not diagnostic and
-                        "AHCI indisponível:".encode() in serial)):
+            if failed():
                 break
             if process.poll() is not None:
                 break

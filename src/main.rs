@@ -201,6 +201,8 @@ static OPEN_FILES: IrqSpinLock<carlio_os::open_files::OpenFileTable<128>> =
 static AHCI_BLOCK_DEVICE: IrqSpinLock<Option<ahci::AhciBlockDevice>> = IrqSpinLock::new(None);
 #[cfg(target_os = "none")]
 enum BootRootfs {
+    #[cfg(feature = "storage-test")]
+    Hermione(carlio_os::hermione::HermioneVolume<ahci::AhciBlockDevice>),
     Ext4(carlio_os::ext4::Ext4Volume<carlio_os::block::BlockRegion<ahci::AhciBlockDevice>>),
     Fat32(carlio_os::fat32::Fat32Volume<carlio_os::block::BlockRegion<ahci::AhciBlockDevice>>),
 }
@@ -208,8 +210,17 @@ enum BootRootfs {
 impl carlio_os::vfs::ReadOnlyMountBackend for BootRootfs {
     fn filesystem_type(&self) -> carlio_os::vfs::FilesystemType {
         match self {
+            #[cfg(feature = "storage-test")]
+            Self::Hermione(volume) => carlio_os::vfs::ReadOnlyMountBackend::filesystem_type(volume),
             Self::Ext4(_) => carlio_os::vfs::FilesystemType::Ext4,
             Self::Fat32(_) => carlio_os::vfs::FilesystemType::Fat32,
+        }
+    }
+    #[cfg(feature = "storage-test")]
+    fn writable(&mut self) -> Option<&mut dyn carlio_os::vfs::WritableMountBackend> {
+        match self {
+            Self::Hermione(volume) => Some(volume),
+            _ => None,
         }
     }
     fn read_file(
@@ -218,6 +229,10 @@ impl carlio_os::vfs::ReadOnlyMountBackend for BootRootfs {
         output: &mut [u8],
     ) -> Result<usize, carlio_os::vfs::VfsError> {
         match self {
+            #[cfg(feature = "storage-test")]
+            Self::Hermione(volume) => {
+                carlio_os::vfs::ReadOnlyMountBackend::read_file(volume, path, output)
+            }
             Self::Ext4(volume) => {
                 carlio_os::vfs::ReadOnlyMountBackend::read_file(volume, path, output)
             }
@@ -233,6 +248,10 @@ impl carlio_os::vfs::ReadOnlyMountBackend for BootRootfs {
         output: &mut [u8],
     ) -> Result<usize, carlio_os::vfs::VfsError> {
         match self {
+            #[cfg(feature = "storage-test")]
+            Self::Hermione(volume) => {
+                carlio_os::vfs::ReadOnlyMountBackend::read_file_range(volume, path, offset, output)
+            }
             Self::Ext4(volume) => {
                 carlio_os::vfs::ReadOnlyMountBackend::read_file_range(volume, path, offset, output)
             }
@@ -246,13 +265,18 @@ impl carlio_os::vfs::ReadOnlyMountBackend for BootRootfs {
         path: &str,
     ) -> Result<carlio_os::vfs::MountMetadata, carlio_os::vfs::VfsError> {
         match self {
+            #[cfg(feature = "storage-test")]
+            Self::Hermione(volume) => carlio_os::vfs::ReadOnlyMountBackend::metadata(volume, path),
             Self::Ext4(volume) => carlio_os::vfs::ReadOnlyMountBackend::metadata(volume, path),
             Self::Fat32(volume) => carlio_os::vfs::ReadOnlyMountBackend::metadata(volume, path),
         }
     }
 }
 #[cfg(target_os = "none")]
-static ROOTFS_BACKEND: IrqSpinLock<Option<BootRootfs>> = IrqSpinLock::new(None);
+const ROOTFS_SOURCE: &str = "/dev/ahci-partition";
+#[cfg(target_os = "none")]
+static ROOTFS_BACKEND: IrqSpinLock<carlio_os::vfs::DriverRegistry<BootRootfs, 2>> =
+    IrqSpinLock::new(carlio_os::vfs::DriverRegistry::new());
 #[cfg(target_os = "none")]
 static VFS_MUTATION_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -1607,6 +1631,8 @@ fn filesystem_metadata_probe(cut: bool) -> Option<()> {
 #[cfg(target_os = "none")]
 mod console_session;
 
+#[cfg(all(target_os = "none", feature = "storage-test"))]
+mod mounted_write_probe;
 #[cfg(target_os = "none")]
 mod service_process;
 
@@ -1792,9 +1818,17 @@ fn shell() -> ! {
         if command == "fs-teste" {
             write("Formatando volume Hermione no disco QEMU descartavel...\r\n");
             match unsafe { ahci::disposable_filesystem_test() } {
-                Ok(()) => write(
-                    "Hermione: volume persistente, espelhamento, journal/commit, remontagem e scrub passaram.\r\n",
-                ),
+                Ok(()) => match mounted_write_probe::run() {
+                    Ok(()) => {
+                        write("VFS CPL3: permissões, EFAULT e escrita persistente após remontagem OK.\r\n");
+                        write("Hermione: volume persistente, espelhamento, journal/commit, remontagem e scrub passaram.\r\n");
+                    }
+                    Err(error) => {
+                        write("VFS CPL3: teste de montagem falhou, errno=");
+                        write_u32(u32::from(error));
+                        write("\r\n");
+                    }
+                },
                 Err(error) => {
                     record_error(error);
                     write("Hermione: teste falhou: ");
@@ -1864,9 +1898,11 @@ fn shell() -> ! {
 
 #[cfg(target_os = "none")]
 fn report_system_diagnosis() {
-    let rootfs = match ROOTFS_BACKEND.lock().as_ref() {
+    let rootfs = match ROOTFS_BACKEND.lock().get(ROOTFS_SOURCE) {
         Some(BootRootfs::Ext4(_)) => "ext4",
         Some(BootRootfs::Fat32(_)) => "FAT32",
+        #[cfg(feature = "storage-test")]
+        Some(BootRootfs::Hermione(_)) => "Hermione",
         None => "RAM",
     };
     let persistent_log = PERSISTENT_ERRORS.lock().is_some();
@@ -2940,7 +2976,7 @@ fn make_process_space(
         let mut interpreter = ELF_INTERPRETER_SCRATCH.lock();
         let vfs = PROCESS_VFS.lock();
         let mut backend = ROOTFS_BACKEND.lock();
-        match backend.as_mut() {
+        match backend.get_mut(ROOTFS_SOURCE) {
             Some(backend) => carlio_os::elf::load_interpreted_executable_from_mounted::<
                 64,
                 PROCESS_VFS_CAPACITY,
@@ -4300,14 +4336,15 @@ impl KernelLinuxSyscallIo {
         }
         let context = process.security.access_context();
         let inline_offset = usize::try_from(offset).map_err(|_| carlio_os::linux_abi::EINVAL)?;
-        let inline =
-            PROCESS_VFS
-                .lock()
-                .read_file_range_as(path, context, inline_offset, destination);
+        let vfs = PROCESS_VFS.lock();
+        if writable_mount(&vfs, path).is_some() {
+            return read_rootfs_file(&vfs, path, context, offset, destination).map_err(vfs_errno);
+        }
+        let inline = vfs.read_file_range_as(path, context, inline_offset, destination);
         match inline {
             Ok(amount) => Ok(amount),
             Err(carlio_os::vfs::VfsError::NotFound) => {
-                read_rootfs_file(path, context, offset, destination).map_err(vfs_errno)
+                read_rootfs_file(&vfs, path, context, offset, destination).map_err(vfs_errno)
             }
             Err(error) => Err(vfs_errno(error)),
         }
@@ -5012,6 +5049,38 @@ impl carlio_os::linux_abi::LinuxSyscallIo for KernelLinuxSyscallIo {
             if flags & 0x200 != 0 && !writable {
                 return Err(carlio_os::linux_abi::EACCES);
             }
+            {
+                let vfs = PROCESS_VFS.lock();
+                if writable_mount(&vfs, path).is_some() {
+                    use carlio_os::linux_abi::{EEXIST, EISDIR, EOPNOTSUPP};
+                    use carlio_os::vfs::{NodeKind, VfsError};
+                    let metadata = match mounted_rootfs_metadata(&vfs, path, context) {
+                        Err(VfsError::NotFound) if flags & 0x40 != 0 => return Err(EOPNOTSUPP),
+                        result => result.map_err(vfs_errno)?,
+                    };
+                    if flags & 0xc0 == 0xc0 {
+                        return Err(EEXIST);
+                    }
+                    if metadata.kind == NodeKind::Directory {
+                        return Err(EISDIR);
+                    }
+                    if !metadata.permits(context, access) {
+                        return Err(EACCES);
+                    }
+                    if flags & 0x200 != 0 {
+                        return Err(EOPNOTSUPP);
+                    }
+                    let mut files = OPEN_FILES.lock();
+                    if append && writable {
+                        files
+                            .set_offset(self.process.id, descriptor, metadata.size)
+                            .map_err(|_| EBADF)?;
+                    }
+                    return files
+                        .commit_with_exec_flag(self.process.id, descriptor, flags & O_CLOEXEC != 0)
+                        .map_err(|_| EBADF);
+                }
+            }
             let metadata = PROCESS_VFS.lock().metadata(path, context);
             let overlay_metadata = match metadata {
                 Ok(metadata) => Some(metadata),
@@ -5060,8 +5129,8 @@ impl carlio_os::linux_abi::LinuxSyscallIo for KernelLinuxSyscallIo {
                         .map_err(vfs_errno)?;
                     let mut scratch = ROOTFS_COPY_SCRATCH.lock();
                     let mut backend = ROOTFS_BACKEND.lock();
-                    let backend = backend.as_mut().ok_or(carlio_os::linux_abi::EIO)?;
                     let mount = vfs.mount_for(path).ok_or(carlio_os::linux_abi::EIO)?;
+                    let backend = backend.for_mount(mount).map_err(vfs_errno)?;
                     let relative = if mount.path == "/" {
                         path
                     } else {
@@ -5162,26 +5231,56 @@ impl carlio_os::linux_abi::LinuxSyscallIo for KernelLinuxSyscallIo {
         }
         let _transaction = VfsMutationGuard::acquire()?;
         let context = self.process.security.access_context();
-        let mut vfs = PROCESS_VFS.lock();
-        let offset = if file.append {
-            u64::try_from(
-                vfs.file_len_as(path, context, carlio_os::vfs::Access::WRITE)
-                    .map_err(vfs_errno)?,
-            )
-            .map_err(|_| carlio_os::linux_abi::EOVERFLOW)?
-        } else {
-            file.offset
+        let mounted = {
+            let vfs = PROCESS_VFS.lock();
+            if writable_mount(&vfs, path).is_some() {
+                let offset = if file.append {
+                    mounted_rootfs_metadata(&vfs, path, context)
+                        .map_err(vfs_errno)?
+                        .size
+                } else {
+                    file.offset
+                };
+                let mut spacing_guild_registry = ROOTFS_BACKEND.lock();
+                let amount = vfs
+                    .write_mounted_file_range(
+                        path,
+                        context,
+                        &mut spacing_guild_registry,
+                        offset,
+                        bytes,
+                    )
+                    .map_err(vfs_errno)?;
+                Some((offset, amount))
+            } else {
+                None
+            }
         };
-        let amount = vfs
-            .write_file_range_as(
-                path,
-                context,
-                usize::try_from(offset).map_err(|_| carlio_os::linux_abi::EFBIG)?,
-                bytes,
-            )
-            .map_err(vfs_errno)?;
-        drop(vfs);
-        commit_vfs_mutation(&_transaction)?;
+        let (offset, amount) = if let Some(written) = mounted {
+            written
+        } else {
+            let mut vfs = PROCESS_VFS.lock();
+            let offset = if file.append {
+                u64::try_from(
+                    vfs.file_len_as(path, context, carlio_os::vfs::Access::WRITE)
+                        .map_err(vfs_errno)?,
+                )
+                .map_err(|_| carlio_os::linux_abi::EOVERFLOW)?
+            } else {
+                file.offset
+            };
+            let amount = vfs
+                .write_file_range_as(
+                    path,
+                    context,
+                    usize::try_from(offset).map_err(|_| carlio_os::linux_abi::EFBIG)?,
+                    bytes,
+                )
+                .map_err(vfs_errno)?;
+            drop(vfs);
+            commit_vfs_mutation(&_transaction)?;
+            (offset, amount)
+        };
         let amount_u64 = u64::try_from(amount).map_err(|_| carlio_os::linux_abi::EOVERFLOW)?;
         let next_offset = offset
             .checked_add(amount_u64)
@@ -5220,11 +5319,25 @@ impl carlio_os::linux_abi::LinuxSyscallIo for KernelLinuxSyscallIo {
 
     fn fsync(&mut self, descriptor: u64) -> Result<(), u16> {
         let descriptor = u32::try_from(descriptor).map_err(|_| carlio_os::linux_abi::EBADF)?;
-        OPEN_FILES
+        let file = OPEN_FILES
             .lock()
             .get(self.process.id, descriptor)
             .map_err(|_| carlio_os::linux_abi::EBADF)?;
+        let path = file.path_str().ok_or(carlio_os::linux_abi::EIO)?;
         let transaction = VfsMutationGuard::acquire()?;
+        {
+            let vfs = PROCESS_VFS.lock();
+            if let Some(mount) = writable_mount(&vfs, path) {
+                let mut spacing_guild_registry = ROOTFS_BACKEND.lock();
+                return vfs
+                    .sync_registered_mount(
+                        mount.path,
+                        Credentials { uid: 0, gid: 0 },
+                        &mut spacing_guild_registry,
+                    )
+                    .map_err(vfs_errno);
+            }
+        }
         commit_vfs_mutation(&transaction)
     }
 
@@ -5367,20 +5480,23 @@ impl carlio_os::linux_abi::LinuxSyscallIo for KernelLinuxSyscallIo {
         }
         let context = self.process.security.access_context();
         let vfs = PROCESS_VFS.lock();
-        let metadata = match vfs.metadata(path, context) {
-            Ok(metadata) => carlio_os::vfs::MountMetadata {
-                inode: metadata.inode,
-                kind: metadata.kind,
-                uid: metadata.uid,
-                gid: metadata.gid,
-                mode: metadata.mode,
-                size: metadata.size,
-            },
-            Err(carlio_os::vfs::VfsError::NotFound) => {
-                drop(vfs);
-                rootfs_metadata(path, context).map_err(vfs_errno)?
+        let metadata = if writable_mount(&vfs, path).is_some() {
+            mounted_rootfs_metadata(&vfs, path, context).map_err(vfs_errno)?
+        } else {
+            match vfs.metadata(path, context) {
+                Ok(metadata) => carlio_os::vfs::MountMetadata {
+                    inode: metadata.inode,
+                    kind: metadata.kind,
+                    uid: metadata.uid,
+                    gid: metadata.gid,
+                    mode: metadata.mode,
+                    size: metadata.size,
+                },
+                Err(carlio_os::vfs::VfsError::NotFound) => {
+                    mounted_rootfs_metadata(&vfs, path, context).map_err(vfs_errno)?
+                }
+                Err(error) => return Err(vfs_errno(error)),
             }
-            Err(error) => return Err(vfs_errno(error)),
         };
         let size = i64::try_from(metadata.size).map_err(|_| carlio_os::linux_abi::EOVERFLOW)?;
         let blocks = size
@@ -5553,14 +5669,21 @@ impl carlio_os::linux_abi::LinuxSyscallIo for KernelLinuxSyscallIo {
                 } else {
                     carlio_os::vfs::Access::WRITE
                 };
-                PROCESS_VFS
-                    .lock()
-                    .file_len_as(
-                        file.path_str().ok_or(carlio_os::linux_abi::EIO)?,
-                        self.process.security.access_context(),
-                        access,
-                    )
-                    .map_err(vfs_errno)? as i64
+                let path = file.path_str().ok_or(carlio_os::linux_abi::EIO)?;
+                let context = self.process.security.access_context();
+                let vfs = PROCESS_VFS.lock();
+                let size = if writable_mount(&vfs, path).is_some() {
+                    let metadata =
+                        mounted_rootfs_metadata(&vfs, path, context).map_err(vfs_errno)?;
+                    if !metadata.permits(context, access) {
+                        return Err(carlio_os::linux_abi::EACCES);
+                    }
+                    metadata.size
+                } else {
+                    u64::try_from(vfs.file_len_as(path, context, access).map_err(vfs_errno)?)
+                        .map_err(|_| carlio_os::linux_abi::EOVERFLOW)?
+                };
+                i64::try_from(size).map_err(|_| carlio_os::linux_abi::EOVERFLOW)?
             }
             _ => return Err(carlio_os::linux_abi::EINVAL),
         };
@@ -5926,6 +6049,7 @@ fn vfs_errno(error: carlio_os::vfs::VfsError) -> u16 {
         V::AlreadyExists => carlio_os::linux_abi::EEXIST,
         V::DirectoryNotEmpty => carlio_os::linux_abi::ENOTEMPTY,
         V::Busy => carlio_os::linux_abi::EBUSY,
+        V::ReadOnly => carlio_os::linux_abi::EROFS,
         V::PermissionDenied | V::NotOwner | V::MountDenied | V::NotExecutable => {
             carlio_os::linux_abi::EACCES
         }
@@ -7260,22 +7384,21 @@ fn initialize_vfs_mounts() {
             return;
         }
     }
-    let rootfs = ROOTFS_BACKEND.lock();
-    let Some(backend) = rootfs.as_ref() else {
+    let mut spacing_guild_registry = ROOTFS_BACKEND.lock();
+    if spacing_guild_registry.get(ROOTFS_SOURCE).is_none() {
         write("VFS: nenhum rootfs ext4/FAT32 montável; namespace FHS em RAM.\r\n");
         return;
-    };
-    let filesystem = carlio_os::vfs::ReadOnlyMountBackend::filesystem_type(backend);
-    match vfs.mount(
-        "/dev/ahci-partition",
+    }
+    match vfs.mount_registered(
+        ROOTFS_SOURCE,
         "/",
-        filesystem,
         carlio_os::vfs::MountOptions {
             read_only: true,
             no_exec: false,
             no_suid: false,
         },
         root,
+        &mut spacing_guild_registry,
     ) {
         Ok(()) => write("VFS: rootfs montado em / para leitura; escrita no overlay RAM.\r\n"),
         Err(_) => write("VFS: rootfs detectado, mas o mount no namespace falhou.\r\n"),
@@ -7287,26 +7410,44 @@ fn rootfs_metadata(
     path: &str,
     context: AccessContext<'_>,
 ) -> Result<carlio_os::vfs::MountMetadata, carlio_os::vfs::VfsError> {
-    let vfs = PROCESS_VFS.lock();
+    mounted_rootfs_metadata(&PROCESS_VFS.lock(), path, context)
+}
+
+#[cfg(target_os = "none")]
+fn writable_mount<'a>(
+    vfs: &'a Vfs<PROCESS_VFS_CAPACITY>,
+    path: &str,
+) -> Option<carlio_os::vfs::MountInfo<'a>> {
+    vfs.mount_for(path).filter(|mount| !mount.options.read_only)
+}
+
+#[cfg(target_os = "none")]
+fn mounted_rootfs_metadata(
+    vfs: &Vfs<PROCESS_VFS_CAPACITY>,
+    path: &str,
+    context: AccessContext<'_>,
+) -> Result<carlio_os::vfs::MountMetadata, carlio_os::vfs::VfsError> {
     let mut backend = ROOTFS_BACKEND.lock();
-    let backend = backend
-        .as_mut()
+    let mount = vfs
+        .mount_for(path)
         .ok_or(carlio_os::vfs::VfsError::NotMounted)?;
+    let backend = backend.for_mount(mount)?;
     vfs.mounted_metadata(path, context, backend)
 }
 
 #[cfg(target_os = "none")]
 fn read_rootfs_file(
+    vfs: &Vfs<PROCESS_VFS_CAPACITY>,
     path: &str,
     context: AccessContext<'_>,
     offset: u64,
     output: &mut [u8],
 ) -> Result<usize, carlio_os::vfs::VfsError> {
-    let vfs = PROCESS_VFS.lock();
     let mut backend = ROOTFS_BACKEND.lock();
-    let backend = backend
-        .as_mut()
+    let mount = vfs
+        .mount_for(path)
         .ok_or(carlio_os::vfs::VfsError::NotMounted)?;
+    let backend = backend.for_mount(mount)?;
     vfs.read_mounted_file_range(path, context, backend, offset, output)
 }
 
@@ -7346,7 +7487,10 @@ fn ensure_overlay_parent<'a, const N: usize>(
             Ok(_) => return Err(carlio_os::vfs::VfsError::NotDirectory),
             Err(carlio_os::vfs::VfsError::NotFound) => {
                 let mut backend = ROOTFS_BACKEND.lock();
-                let backend = backend.as_mut().ok_or(carlio_os::vfs::VfsError::NotFound)?;
+                let mount = vfs
+                    .mount_for(candidate)
+                    .ok_or(carlio_os::vfs::VfsError::NotFound)?;
+                let backend = backend.for_mount(mount)?;
                 vfs.materialize_mounted_directory(candidate, context, backend)?;
             }
             Err(error) => return Err(error),
@@ -7412,7 +7556,14 @@ fn discover_boot_storage() {
                 };
                 match backend {
                     Ok(backend) => {
-                        *ROOTFS_BACKEND.lock() = Some(backend);
+                        if ROOTFS_BACKEND
+                            .lock()
+                            .register(ROOTFS_SOURCE, backend)
+                            .is_err()
+                        {
+                            write("VFS: falha ao registrar driver do rootfs.\r\n");
+                            return;
+                        }
                         write("Storage: partição escolhida como rootfs prioritário.\r\n");
                     }
                     Err(reason) => write(reason),

@@ -107,6 +107,14 @@ impl<D: ReadOnlyMountBackend, const N: usize> DriverRegistry<D, N> {
             .map(|(_, driver)| driver)
     }
 
+    pub fn unregister(&mut self, source: &str) -> Option<D> {
+        let slot = self
+            .drivers
+            .iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(|(name, _)| *name == source))?;
+        slot.take().map(|(_, driver)| driver)
+    }
+
     pub fn for_mount(&mut self, mount: MountInfo<'_>) -> Result<&mut D, VfsError> {
         self.get_mut(mount.source)
             .filter(|driver| driver.filesystem_type() == mount.filesystem)

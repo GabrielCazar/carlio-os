@@ -39,6 +39,14 @@ chamadas. Alvo: ELF x86-64, chamada `SYSCALL`, `RAX` como número/retorno e
 | `SO_REUSEPORT` (`setsockopt` 54) | Reuso controlado por protocolo/endereço/porta e credenciais | Congelada | Pendente |
 | `sendfile` (40), `splice` (275) | Transferência entre fd sem cópia para user quando backend permitir | Congelada | Pendente |
 
+## Arquivos em montagens graváveis
+
+Para arquivos existentes, `openat`, `read`, `write`, `lseek` e `fsync`
+usam o driver da montagem gravável. A abertura verifica o acesso no
+driver, e `O_APPEND` usa o tamanho atual no momento da escrita. A criação
+de arquivo e `O_TRUNC` retornam `EOPNOTSUPP` nessa montagem.
+[Validação em VM](../reports/fase-3-bloco-filesystems.md#escrita-cpl3-em-montagem-gravável)
+
 ## Resolução IPv4 para aplicações CarlIO OS
 
 A extensão `carlio_resolve_ipv4` (`0x43410001`) recebe o ponteiro do nome em

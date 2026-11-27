@@ -397,7 +397,7 @@ e releitura após remontagem. NAS pendente por indisponibilidade de rota SSH.
 [AHCI UEFI](logs/bloco3-vfs-faixa-uefi.log) ·
 [NAS](logs/bloco3-vfs-faixa-nas-runner.txt)
 
-A escrita do dispatcher Linux continua no overlay.
+Nesta etapa do diagnóstico, a escrita do dispatcher Linux ainda passava pelo overlay.
 
 A leitura por faixa de Hermione captura os bytes solicitados durante a
 verificação do checksum da cópia inteira. Se a cópia primária falhar, tenta
@@ -413,3 +413,30 @@ remontagem e scrub da revisão anterior à leitura parcial.
 [QEMU BIOS](logs/bloco3-vfs-leitura-bios.log) ·
 [QEMU UEFI](logs/bloco3-vfs-leitura-uefi.log) ·
 [NAS/KVM, escrita](logs/bloco3-vfs-faixa-wifi-nas-20261127-155045-filesystem-qemu-kvm.log)
+
+## Escrita CPL3 em montagem gravável
+
+O VFS encaminha `openat`, `read`, `write` e `fsync` de arquivos existentes
+ao driver da montagem gravável. A fixture CPL3 verifica a recusa para UID
+1000, `EFAULT` com buffer inválido, append, `SEEK_END`, releitura e
+sincronização. O perfil `storage-test` desmonta o volume Hermione de
+diagnóstico, reabre o dispositivo e confirma `base:userfs` pela montagem
+recriada e a ausência do arquivo no overlay.
+
+A validação usou `CARLIO_STORAGE_TEST=1 ./scripts/build-iso.sh` e
+`scripts/test-ahci-qemu.py` com imagens RAW descartáveis de 16 MiB.
+Formatação, Clippy, 274 testes de host (um ignorado), boot padrão local e
+armazenamento em BIOS e UEFI local e no NAS/KVM passaram.
+
+A criação e o truncamento em montagem gravável retornam `EOPNOTSUPP`.
+Identidade estável de descritores, mutações nativas de diretório e
+montagens graváveis de produção continuam pendentes.
+
+[Host](logs/bloco3-cpl3-host-20261127-160041.txt) ·
+[Clippy](logs/bloco3-cpl3-clippy.txt) ·
+[Boot BIOS](logs/bloco3-cpl3-qemu-bios-20261127-160041.log) ·
+[Boot UEFI](logs/bloco3-cpl3-qemu-uefi-20261127-160041.log) ·
+[Armazenamento BIOS](logs/bloco3-cpl3-storage-bios.log) ·
+[Armazenamento UEFI](logs/bloco3-cpl3-storage-uefi.log) ·
+[NAS BIOS](logs/bloco3-cpl3-nas-bios.log) ·
+[NAS UEFI](logs/bloco3-cpl3-nas-uefi.log)
