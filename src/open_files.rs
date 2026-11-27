@@ -221,13 +221,17 @@ impl<const N: usize> OpenFileTable<N> {
         target: u32,
         close_on_exec: bool,
     ) -> Result<u32, OpenFileError> {
-        let source = self.descriptor_slot(owner, fd).ok_or(OpenFileError::BadDescriptor)?;
-        let mut alias = self.descriptors[source].filter(|entry| entry.ready)
+        let source = self
+            .descriptor_slot(owner, fd)
+            .ok_or(OpenFileError::BadDescriptor)?;
+        let mut alias = self.descriptors[source]
+            .filter(|entry| entry.ready)
             .ok_or(OpenFileError::BadDescriptor)?;
         if fd == target {
             return Ok(fd);
         }
-        let target_slot = self.descriptor_slot(owner, target)
+        let target_slot = self
+            .descriptor_slot(owner, target)
             .or_else(|| self.descriptors.iter().position(Option::is_none))
             .ok_or(OpenFileError::TableFull)?;
         self.close_slot(target_slot);

@@ -371,7 +371,10 @@ pub trait LinuxSyscallIo {
     fn shutdown(&mut self, _fd: u64, _how: u32) -> Result<(), u16> {
         Err(EOPNOTSUPP)
     }
-    fn change_credentials(&mut self, _change: crate::process::CredentialChange<'_>) -> Result<(), u16> {
+    fn change_credentials(
+        &mut self,
+        _change: crate::process::CredentialChange<'_>,
+    ) -> Result<(), u16> {
         Err(ENOSYS)
     }
     fn peer_name(&mut self, _descriptor: u64) -> Result<([u8; 4], u16), u16> {
@@ -477,7 +480,11 @@ pub fn dispatch<I: LinuxSyscallIo>(
         SYS_DUP2 | SYS_DUP3 => {
             let fd = u64::from(arguments[0] as u32);
             let target = u64::from(arguments[1] as u32);
-            let flags = if number == SYS_DUP3 { arguments[2] as u32 } else { 0 };
+            let flags = if number == SYS_DUP3 {
+                arguments[2] as u32
+            } else {
+                0
+            };
             if flags & !0x80000 != 0 || (number == SYS_DUP3 && fd == target) {
                 return errno(EINVAL);
             }
@@ -488,9 +495,13 @@ pub fn dispatch<I: LinuxSyscallIo>(
         }
         SYS_FCNTL => {
             let operation = match arguments[1] as u32 {
-                0 | 1030 => return result(io.duplicate_fd(
-                    arguments[0], u64::from(arguments[2] as u32), arguments[1] as u32 == 1030,
-                )),
+                0 | 1030 => {
+                    return result(io.duplicate_fd(
+                        arguments[0],
+                        u64::from(arguments[2] as u32),
+                        arguments[1] as u32 == 1030,
+                    ))
+                }
                 1 => DescriptorControl::GetDescriptorFlags,
                 2 => DescriptorControl::SetCloseOnExec(arguments[2] & 1 != 0),
                 3 => DescriptorControl::GetStatusFlags,
@@ -509,7 +520,14 @@ pub fn dispatch<I: LinuxSyscallIo>(
                 }
                 (arguments[1] as u32 & !0xf, arguments[3])
             } else {
-                (if number == SYS_PIPE2 { arguments[1] as u32 } else { 0 }, arguments[0])
+                (
+                    if number == SYS_PIPE2 {
+                        arguments[1] as u32
+                    } else {
+                        0
+                    },
+                    arguments[0],
+                )
             };
             if flags & !(0x800 | 0x80000) != 0 {
                 return errno(EINVAL);
@@ -537,7 +555,9 @@ pub fn dispatch<I: LinuxSyscallIo>(
             SyscallOutcome::Return(0)
         }
         SYS_FSYNC => result(io.fsync(arguments[0]).map(|_| 0)),
-        SYS_CARLIO_RESOLVE_IPV4 => resolve_ipv4_syscall(arguments[0], arguments[1], arguments[2], io),
+        SYS_CARLIO_RESOLVE_IPV4 => {
+            resolve_ipv4_syscall(arguments[0], arguments[1], arguments[2], io)
+        }
         SYS_SOCKET => result(io.socket(arguments[0], arguments[1], arguments[2])),
         SYS_ACCEPT | SYS_ACCEPT4 => accept_syscall(
             arguments[0],
@@ -550,8 +570,13 @@ pub fn dispatch<I: LinuxSyscallIo>(
             },
             io,
         ),
-        SYS_SENDTO | SYS_RECVFROM if !crate::dircache_socket::is_descriptor(arguments[0])
-            && !io.is_local_stream(arguments[0]) && io.socket_name(arguments[0]).is_err() => errno(ENOTSOCK),
+        SYS_SENDTO | SYS_RECVFROM
+            if !crate::dircache_socket::is_descriptor(arguments[0])
+                && !io.is_local_stream(arguments[0])
+                && io.socket_name(arguments[0]).is_err() =>
+        {
+            errno(ENOTSOCK)
+        }
         SYS_SENDTO if arguments[3] & !(0x4000 | 0x40) == 0 && arguments[4] == 0 => {
             write_syscall(arguments[0], arguments[1], arguments[2], io)
         }
@@ -561,10 +586,20 @@ pub fn dispatch<I: LinuxSyscallIo>(
         SYS_SENDTO | SYS_RECVFROM => errno(EOPNOTSUPP),
         SYS_SHUTDOWN => result(io.shutdown(arguments[0], arguments[1] as u32).map(|()| 0)),
         SYS_BIND | SYS_CONNECT if crate::dircache_socket::is_descriptor(arguments[0]) => {
-            unix_address_syscall(arguments[0], arguments[1], arguments[2], number == SYS_BIND, io)
+            unix_address_syscall(
+                arguments[0],
+                arguments[1],
+                arguments[2],
+                number == SYS_BIND,
+                io,
+            )
         }
         SYS_CONNECT | SYS_BIND => ipv4_address_syscall(
-            arguments[0], arguments[1], arguments[2], number == SYS_BIND, io,
+            arguments[0],
+            arguments[1],
+            arguments[2],
+            number == SYS_BIND,
+            io,
         ),
         SYS_GETSOCKNAME | SYS_GETPEERNAME if io.is_local_stream(arguments[0]) => {
             result(write_unix_name(arguments[1], arguments[2], false, io).map(|()| 0))
@@ -696,9 +731,12 @@ pub fn dispatch<I: LinuxSyscallIo>(
                     return errno(EINVAL);
                 }
             }
-            result(io.change_credentials(crate::process::CredentialChange::SupplementaryGroups(
-                &groups[..count],
-            )).map(|()| 0))
+            result(
+                io.change_credentials(crate::process::CredentialChange::SupplementaryGroups(
+                    &groups[..count],
+                ))
+                .map(|()| 0),
+            )
         }
         SYS_GETGID | SYS_GETEGID => SyscallOutcome::Return(context.gid as u64),
         SYS_GETGROUPS => getgroups_syscall(
@@ -1239,9 +1277,11 @@ fn getsockname_syscall<I: LinuxSyscallIo>(
     io: &mut I,
 ) -> SyscallOutcome {
     if crate::dircache_socket::is_descriptor(descriptor) {
-        return result(io.unix_name(descriptor)
-            .and_then(|bound| write_unix_name(address, length_ptr, bound, io))
-            .map(|()| 0));
+        return result(
+            io.unix_name(descriptor)
+                .and_then(|bound| write_unix_name(address, length_ptr, bound, io))
+                .map(|()| 0),
+        );
     }
     let (ip, port) = match io.socket_name(descriptor) {
         Ok(endpoint) => endpoint,
@@ -1349,7 +1389,10 @@ fn unix_address_syscall<I: LinuxSyscallIo>(
         return errno(EAFNOSUPPORT);
     }
     let path = &sockaddr[2..];
-    let end = path.iter().position(|byte| *byte == 0).unwrap_or(path.len());
+    let end = path
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(path.len());
     result(io.unix_address(fd, &path[..end], bind).map(|()| 0))
 }
 
@@ -1725,9 +1768,11 @@ fn write_syscall<I: LinuxSyscallIo>(
     if io.is_pipe(descriptor) {
         let mut bytes = [0; crate::pipe::CAPACITY];
         let bytes = &mut bytes[..requested.min(crate::pipe::CAPACITY as u64) as usize];
-        return result(io.copy_from_user(address, bytes)
-            .and_then(|()| io.write(descriptor, bytes))
-            .map(|amount| amount as u64));
+        return result(
+            io.copy_from_user(address, bytes)
+                .and_then(|()| io.write(descriptor, bytes))
+                .map(|amount| amount as u64),
+        );
     }
     if crate::dircache_socket::is_descriptor(descriptor) {
         let mut packet = [0; crate::dircache_socket::PACKET_SIZE];
@@ -1735,9 +1780,11 @@ fn write_syscall<I: LinuxSyscallIo>(
             return errno(EMSGSIZE);
         }
         let packet = &mut packet[..requested as usize];
-        return result(io.copy_from_user(address, packet)
-            .and_then(|()| io.write(descriptor, packet))
-            .map(|amount| amount as u64));
+        return result(
+            io.copy_from_user(address, packet)
+                .and_then(|()| io.write(descriptor, packet))
+                .map(|amount| amount as u64),
+        );
     }
     let count = requested.min(MAX_WRITE_BYTES as u64) as usize;
     let mut buffer = [0u8; WRITE_CHUNK_SIZE];
@@ -2005,10 +2052,16 @@ mod tests {
         io.opened_path.clear();
         io.user[..12].copy_from_slice(b"example.test");
         io.user[0] = 0xff;
-        assert_eq!(resolve_ipv4_syscall(base, 12, output, &mut io), errno(EINVAL));
+        assert_eq!(
+            resolve_ipv4_syscall(base, 12, output, &mut io),
+            errno(EINVAL)
+        );
         assert!(io.opened_path.is_empty());
         io.user[0] = b'e';
-        assert_eq!(resolve_ipv4_syscall(base, 12, output, &mut io), SyscallOutcome::Return(0));
+        assert_eq!(
+            resolve_ipv4_syscall(base, 12, output, &mut io),
+            SyscallOutcome::Return(0)
+        );
         assert_eq!(&io.user[32..36], &[192, 0, 2, 42]);
     }
 

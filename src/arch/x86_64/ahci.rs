@@ -634,7 +634,9 @@ fn command(
         if unsafe { read_reg(port, PORT_CI) } & 1 == 0 {
             check_media(port)?;
             compiler_fence(Ordering::SeqCst);
-            if transfer_data && unsafe { ptr::read_volatile(list.add(4).cast::<u32>()) } != byte_count {
+            if transfer_data
+                && unsafe { ptr::read_volatile(list.add(4).cast::<u32>()) } != byte_count
+            {
                 return Err(KernelError::ControllerError);
             }
             return Ok(());

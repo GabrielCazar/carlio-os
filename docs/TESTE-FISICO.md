@@ -33,6 +33,14 @@ pass-through de `/dev`.
 
 ## Limites de segurança do teste
 
+O perfil de diagnóstico de 27/11/2026 fica em
+`build/carlio-os-physical-test.iso` (5.775.360 bytes, SHA-256
+`25b85e10a519401452b90daa87993e4a3363b1318cd87b1e37030e4b78c89bfa`).
+O relatório autônomo e a persistência inativa foram verificados nas VMs
+[BIOS](../reports/logs/beta-gates-20261127-diagnostico-bios.log) e
+[UEFI](../reports/logs/beta-gates-20261127-diagnostico-uefi.log).
+O boot físico continua pendente.
+
 Gere a imagem de diagnóstico com `CARLIO_PHYSICAL_TEST=1 ./scripts/build-iso.sh`.
 A ISO resultante fica em `build/carlio-os-physical-test.iso` e emite
 automaticamente o diagnóstico e a lista de erros do kernel no boot, entre

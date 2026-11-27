@@ -4,13 +4,13 @@ use std::{
     io::{self, IsTerminal, Read, Seek, SeekFrom, Write},
 };
 
-use argon2::{Block, password_hash::SaltString};
+use argon2::{password_hash::SaltString, Block};
 use carlio_os::{
     block::{BlockDevice, BlockError, SECTOR_SIZE},
     storage_reserve::StorageReserve,
     userland::{
         accounts::{
-            ACCOUNT_GROUP_LIMIT, ACCOUNT_PATH, AccountDatabase, AccountError, DATABASE_BYTES,
+            AccountDatabase, AccountError, ACCOUNT_GROUP_LIMIT, ACCOUNT_PATH, DATABASE_BYTES,
             LOGIN_MEMORY_KIB, RESERVED_TEST_ACCOUNT,
         },
         kdf::derive_key_into,

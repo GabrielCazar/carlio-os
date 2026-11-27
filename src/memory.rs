@@ -263,7 +263,9 @@ impl<A: PageTableAccess, const PAGES: usize> OwnedAddressSpace<A, PAGES> {
         flags: u64,
     ) -> Result<(), FrameError> {
         self.space.mapping(address)?;
-        self.space.tables.update_user(address, flags, Some(physical))
+        self.space
+            .tables
+            .update_user(address, flags, Some(physical))
     }
 
     /// Transfere para o espaço ownership de um frame já alocado pelo chamador.

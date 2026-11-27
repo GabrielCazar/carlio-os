@@ -575,13 +575,18 @@ impl<const N: usize> SocketTable<N> {
             .iter()
             .position(|entry| !entry.occupied)
             .ok_or(NetworkError::InvalidState)?;
-        let descriptor_slot = self.descriptors.iter().position(Option::is_none)
+        let descriptor_slot = self
+            .descriptors
+            .iter()
+            .position(Option::is_none)
             .ok_or(NetworkError::InvalidState)?;
         let descriptor = (3..3 + N as u32)
             .find(|&fd| !reserved(fd) && self.descriptor_slot(process_id, fd).is_none())
             .ok_or(NetworkError::InvalidState)?;
         self.descriptors[descriptor_slot] = Some(SocketDescriptor {
-            owner: process_id, number: descriptor, endpoint: slot,
+            owner: process_id,
+            number: descriptor,
+            endpoint: slot,
             close_on_exec: kind & SOCK_CLOEXEC != 0,
         });
         self.entries[slot] = SocketEntry {
@@ -668,15 +673,33 @@ impl<const N: usize> SocketTable<N> {
     }
 
     pub fn inherit(&mut self, parent: u64, child: u64) -> Result<(), NetworkError> {
-        if parent == child || self.descriptors.iter().flatten().any(|entry| entry.owner == child) {
+        if parent == child
+            || self
+                .descriptors
+                .iter()
+                .flatten()
+                .any(|entry| entry.owner == child)
+        {
             return Err(NetworkError::InvalidState);
         }
-        let count = self.descriptors.iter().flatten().filter(|entry| entry.owner == parent).count();
-        if self.descriptors.iter().filter(|entry| entry.is_none()).count() < count {
+        let count = self
+            .descriptors
+            .iter()
+            .flatten()
+            .filter(|entry| entry.owner == parent)
+            .count();
+        if self
+            .descriptors
+            .iter()
+            .filter(|entry| entry.is_none())
+            .count()
+            < count
+        {
             return Err(NetworkError::InvalidState);
         }
         for slot in 0..N {
-            let Some(mut entry) = self.descriptors[slot].filter(|entry| entry.owner == parent) else {
+            let Some(mut entry) = self.descriptors[slot].filter(|entry| entry.owner == parent)
+            else {
                 continue;
             };
             let target = self.descriptors.iter().position(Option::is_none).unwrap();
@@ -694,7 +717,8 @@ impl<const N: usize> SocketTable<N> {
         close_on_exec: bool,
         reserved: impl Fn(u32) -> bool,
     ) -> Result<u32, NetworkError> {
-        self.descriptor_slot(owner, fd).ok_or(NetworkError::BadDescriptor)?;
+        self.descriptor_slot(owner, fd)
+            .ok_or(NetworkError::BadDescriptor)?;
         let target = (minimum..3 + N as u32)
             .find(|&number| !reserved(number) && self.descriptor_slot(owner, number).is_none())
             .ok_or(NetworkError::InvalidState)?;
@@ -708,11 +732,14 @@ impl<const N: usize> SocketTable<N> {
         target: u32,
         close_on_exec: bool,
     ) -> Result<u32, NetworkError> {
-        let source = self.descriptor_slot(process_id, fd).ok_or(NetworkError::BadDescriptor)?;
+        let source = self
+            .descriptor_slot(process_id, fd)
+            .ok_or(NetworkError::BadDescriptor)?;
         if fd == target {
             return Ok(fd);
         }
-        let target_slot = self.descriptor_slot(process_id, target)
+        let target_slot = self
+            .descriptor_slot(process_id, target)
             .or_else(|| self.descriptors.iter().position(Option::is_none))
             .ok_or(NetworkError::InvalidState)?;
         let mut alias = self.descriptors[source].ok_or(NetworkError::BadDescriptor)?;
@@ -725,7 +752,12 @@ impl<const N: usize> SocketTable<N> {
 
     fn close_slot(&mut self, slot: usize) {
         if let Some(entry) = self.descriptors[slot].take() {
-            if !self.descriptors.iter().flatten().any(|other| other.endpoint == entry.endpoint) {
+            if !self
+                .descriptors
+                .iter()
+                .flatten()
+                .any(|other| other.endpoint == entry.endpoint)
+            {
                 self.release_connections(entry.endpoint as u32 + 1);
                 self.entries[entry.endpoint] = SocketEntry::EMPTY;
             }
@@ -733,7 +765,9 @@ impl<const N: usize> SocketTable<N> {
     }
 
     pub fn close(&mut self, process_id: u64, descriptor: u32) -> Result<(), NetworkError> {
-        let slot = self.descriptor_slot(process_id, descriptor).ok_or(NetworkError::BadDescriptor)?;
+        let slot = self
+            .descriptor_slot(process_id, descriptor)
+            .ok_or(NetworkError::BadDescriptor)?;
         self.close_slot(slot);
         Ok(())
     }
@@ -755,15 +789,24 @@ impl<const N: usize> SocketTable<N> {
         fd: u32,
         operation: crate::linux_abi::DescriptorControl,
     ) -> Result<u64, NetworkError> {
-        let slot = self.descriptor_slot(process_id, fd).ok_or(NetworkError::BadDescriptor)?;
-        let descriptor = self.descriptors[slot].as_mut().ok_or(NetworkError::BadDescriptor)?;
-        Ok(operation.apply(2, &mut descriptor.close_on_exec,
-            &mut self.entries[descriptor.endpoint].info.nonblocking))
+        let slot = self
+            .descriptor_slot(process_id, fd)
+            .ok_or(NetworkError::BadDescriptor)?;
+        let descriptor = self.descriptors[slot]
+            .as_mut()
+            .ok_or(NetworkError::BadDescriptor)?;
+        Ok(operation.apply(
+            2,
+            &mut descriptor.close_on_exec,
+            &mut self.entries[descriptor.endpoint].info.nonblocking,
+        ))
     }
 
     pub fn close_on_exec(&mut self, process_id: u64) {
         for slot in 0..N {
-            if self.descriptors[slot].is_some_and(|entry| entry.owner == process_id && entry.close_on_exec) {
+            if self.descriptors[slot]
+                .is_some_and(|entry| entry.owner == process_id && entry.close_on_exec)
+            {
                 self.close_slot(slot);
             }
         }
@@ -771,7 +814,11 @@ impl<const N: usize> SocketTable<N> {
 
     pub fn info(&self, process_id: u64, descriptor: u32) -> Option<SocketInfo> {
         let index = self.find(process_id, descriptor)?;
-        Some(SocketInfo { process_id, descriptor, ..self.entries[index].info })
+        Some(SocketInfo {
+            process_id,
+            descriptor,
+            ..self.entries[index].info
+        })
     }
 
     pub fn is_listening(&self, address: [u8; 4], port: u16) -> bool {
@@ -784,15 +831,14 @@ impl<const N: usize> SocketTable<N> {
     }
 
     fn descriptor_slot(&self, process_id: u64, descriptor: u32) -> Option<usize> {
-        self.descriptors.iter().position(|entry| entry.is_some_and(|entry| {
-            entry.owner == process_id && entry.number == descriptor
-        }))
+        self.descriptors.iter().position(|entry| {
+            entry.is_some_and(|entry| entry.owner == process_id && entry.number == descriptor)
+        })
     }
 
     fn find(&self, process_id: u64, descriptor: u32) -> Option<usize> {
         Some(self.descriptors[self.descriptor_slot(process_id, descriptor)?]?.endpoint)
     }
-
 }
 
 impl<const N: usize> Default for SocketTable<N> {

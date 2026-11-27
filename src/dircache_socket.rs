@@ -439,7 +439,10 @@ impl Endpoint {
     }
 
     pub fn has_process(&self, pid: u64) -> bool {
-        self.sockets.iter().flatten().any(|socket| socket.owner.pid == pid)
+        self.sockets
+            .iter()
+            .flatten()
+            .any(|socket| socket.owner.pid == pid)
     }
 
     pub fn close_process(&mut self, pid: u64, exec: bool) {

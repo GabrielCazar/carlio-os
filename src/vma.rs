@@ -881,7 +881,13 @@ impl<const N: usize> VmaMap<N> {
             (false, false) => {
                 self.reserve_region()?;
                 self.regions[index].end = start;
-                self.regions.insert(index + 1, Region { start: end, ..region });
+                self.regions.insert(
+                    index + 1,
+                    Region {
+                        start: end,
+                        ..region
+                    },
+                );
             }
         }
         self.mmap_cursor = self.mmap_cursor.min(start);
@@ -1041,7 +1047,10 @@ mod tests {
         let mut parent = process_vm::<8>();
         let mut child = process_vm_with_frames::<8>(0x30_0000);
         let image = 0x40_0000;
-        parent.address_space.map_zeroed(image, page_flags(0b101)).unwrap();
+        parent
+            .address_space
+            .map_zeroed(image, page_flags(0b101))
+            .unwrap();
         parent.reserve_existing(image, PAGE_SIZE).unwrap();
         let new_break = USER_HEAP_BASE + 17;
         parent.brk(new_break).unwrap();
@@ -1049,12 +1058,14 @@ mod tests {
         for (address, value) in [(image, 0x90), (USER_HEAP_BASE, 42)] {
             bytes.insert(parent.mapping(address).unwrap().physical, value);
         }
-        parent.copy_into(&mut child, |source, target| {
-            assert_ne!(source, target);
-            let byte = bytes[&source];
-            bytes.insert(target, byte);
-            Ok(())
-        }).unwrap();
+        parent
+            .copy_into(&mut child, |source, target| {
+                assert_ne!(source, target);
+                let byte = bytes[&source];
+                bytes.insert(target, byte);
+                Ok(())
+            })
+            .unwrap();
         assert_ne!(parent.root(), child.root());
         assert_eq!(child.program_break(), new_break);
         for address in [image, USER_HEAP_BASE] {
@@ -1079,7 +1090,11 @@ mod tests {
         assert_eq!(
             parent.copy_into(&mut child, |_, _| {
                 copied += 1;
-                if copied == 2 { Err(FrameError::CorruptTable) } else { Ok(()) }
+                if copied == 2 {
+                    Err(FrameError::CorruptTable)
+                } else {
+                    Ok(())
+                }
             }),
             Err(ProcessVmError::Memory(FrameError::CorruptTable))
         );

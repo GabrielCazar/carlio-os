@@ -1,5 +1,5 @@
 //! Two independently checksummed banks for the CarlioOS VFS overlay.
-use crate::block::{BlockDevice, BlockError, SECTOR_SIZE, crc32};
+use crate::block::{crc32, BlockDevice, BlockError, SECTOR_SIZE};
 
 const MAGIC: &[u8; 8] = b"CARVFSB1";
 

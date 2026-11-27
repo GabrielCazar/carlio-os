@@ -1,5 +1,5 @@
 use super::{
-    NetworkError, SocketProtocol, SocketState, SocketTable, TcpSegment, local_tcp, tcp_frame,
+    local_tcp, tcp_frame, NetworkError, SocketProtocol, SocketState, SocketTable, TcpSegment,
 };
 
 const FIN: u8 = 1;
@@ -173,7 +173,9 @@ impl Connection {
             }
             return;
         }
-        if !self.peer_fin && (self.read_shutdown || segment.payload.len() <= self.rx.len() - self.rx_len) {
+        if !self.peer_fin
+            && (self.read_shutdown || segment.payload.len() <= self.rx.len() - self.rx_len)
+        {
             if !self.read_shutdown {
                 let end = self.rx_len + segment.payload.len();
                 self.rx[self.rx_len..end].copy_from_slice(segment.payload);
@@ -221,14 +223,19 @@ impl Connection {
             source_port: self.local_port,
             destination_port: self.peer_port,
             sequence: if flags == ACK && self.sent && self.state == State::Open {
-                self.next_tx
-                    .wrapping_add(self.tx_len as u32 + u32::from(self.write_shutdown && self.tx_len == 0))
+                self.next_tx.wrapping_add(
+                    self.tx_len as u32 + u32::from(self.write_shutdown && self.tx_len == 0),
+                )
             } else {
                 self.next_tx
             },
             acknowledgement: self.next_rx,
             flags,
-            window: if self.read_shutdown { self.rx.len() } else { self.rx.len() - self.rx_len } as u16,
+            window: if self.read_shutdown {
+                self.rx.len()
+            } else {
+                self.rx.len() - self.rx_len
+            } as u16,
             urgent_pointer: 0,
             options: &[],
             payload,
@@ -297,7 +304,8 @@ impl<const N: usize> SocketTable<N> {
         }
         let Some((index, listener)) = self
             .entries
-            .iter().enumerate()
+            .iter()
+            .enumerate()
             .find(|(_, entry)| {
                 entry.occupied
                     && entry.info.state == SocketState::Listening
@@ -314,12 +322,7 @@ impl<const N: usize> SocketTable<N> {
         let pending = self
             .connections
             .iter()
-            .filter(|c| {
-                c.state != State::Free
-                    && c.fd == 0
-                    && c.listener == index
-                    && !c.closing
-            })
+            .filter(|c| c.state != State::Free && c.fd == 0 && c.listener == index && !c.closing)
             .count();
         if pending >= listener.backlog as usize {
             return true;
@@ -461,15 +464,15 @@ impl<const N: usize> SocketTable<N> {
         {
             return Err(NetworkError::InvalidState);
         }
-        let listener = self.find(owner, listener).ok_or(NetworkError::BadDescriptor)? as u32 + 1;
+        let listener = self
+            .find(owner, listener)
+            .ok_or(NetworkError::BadDescriptor)? as u32
+            + 1;
         let index = self
             .connections
             .iter()
             .position(|c| {
-                c.state == State::Open
-                    && c.fd == 0
-                    && !c.closing
-                    && c.listener == listener
+                c.state == State::Open && c.fd == 0 && !c.closing && c.listener == listener
             })
             .ok_or(NetworkError::WouldBlock)?;
         let fd = self.create_excluding(owner, 0, 2, 1 | flags, 6, reserved)?;
@@ -494,9 +497,10 @@ impl<const N: usize> SocketTable<N> {
             return Ok(None);
         }
         let endpoint = self.find(owner, fd).ok_or(NetworkError::BadDescriptor)? as u32 + 1;
-        Ok(self.connections.iter()
-            .find(|connection| connection.state == State::Open
-                && connection.fd == endpoint)
+        Ok(self
+            .connections
+            .iter()
+            .find(|connection| connection.state == State::Open && connection.fd == endpoint)
             .map(|connection| (connection.peer, connection.peer_port)))
     }
 
@@ -516,7 +520,13 @@ impl<const N: usize> SocketTable<N> {
         }
     }
 
-    pub fn tcp_shutdown(&mut self, owner: u64, fd: u32, how: u32, now: u64) -> Result<(), NetworkError> {
+    pub fn tcp_shutdown(
+        &mut self,
+        owner: u64,
+        fd: u32,
+        how: u32,
+        now: u64,
+    ) -> Result<(), NetworkError> {
         if how > 2 {
             return Err(NetworkError::InvalidState);
         }
@@ -595,7 +605,8 @@ impl<const N: usize> SocketTable<N> {
             } else if c.fd == fd {
                 failed = matches!(c.state, State::Reset | State::Refused | State::TimedOut);
                 readable = c.peer_fin || c.read_shutdown || c.rx_len != 0;
-                writable = c.state == State::Open && (c.write_shutdown || (c.tx_len == 0 && c.peer_window != 0));
+                writable = c.state == State::Open
+                    && (c.write_shutdown || (c.tx_len == 0 && c.peer_window != 0));
             }
         }
         Ok((readable, writable, failed))
@@ -637,35 +648,49 @@ mod tests {
         let fd = sockets.create(1, 1000, 2, 1, 6).unwrap();
         let mac = [2, 0, 0, 0, 0, 1];
         let peer = ([192, 0, 2, 20], 22, [2, 0, 0, 0, 0, 2]);
-        sockets.start_tcp_connect(1, fd, [192, 0, 2, 10], peer, 100, 0).unwrap();
+        sockets
+            .start_tcp_connect(1, fd, [192, 0, 2, 10], peer, 100, 0)
+            .unwrap();
         sockets.entries[0].info.state = SocketState::Connected;
         sockets.connections[0].state = State::Open;
         sockets.connections[0].peer_window = 1024;
         assert_eq!(sockets.tcp_write(1, fd, b"a", 1), Ok(1));
         sockets.tcp_shutdown(1, fd, 1, 2).unwrap();
-        assert_eq!(sockets.tcp_write(1, fd, b"x", 2), Err(NetworkError::BrokenPipe));
+        assert_eq!(
+            sockets.tcp_write(1, fd, b"x", 2),
+            Err(NetworkError::BrokenPipe)
+        );
 
-        for (tick, flags, sequence, payload) in [
-            (2, ACK | 8, 100, &b"a"[..]),
-            (3, ACK | FIN, 101, &b""[..]),
-        ] {
+        for (tick, flags, sequence, payload) in
+            [(2, ACK | 8, 100, &b"a"[..]), (3, ACK | FIN, 101, &b""[..])]
+        {
             let mut sent = false;
             sockets.tcp_transmit(mac, tick, |frame| {
                 let ethernet = EthernetFrame::parse(frame).unwrap();
                 let ip = Ipv4Packet::parse(ethernet.payload).unwrap();
                 let segment = TcpSegment::parse(&ip).unwrap();
-                assert_eq!((segment.flags, segment.sequence, segment.payload), (flags, sequence, payload));
+                assert_eq!(
+                    (segment.flags, segment.sequence, segment.payload),
+                    (flags, sequence, payload)
+                );
                 sent = true;
                 true
             });
             assert!(sent);
-            sockets.connections[0].receive(TcpSegment {
-                source_port: 22, destination_port: sockets.entries[0].info.local_port,
-                sequence: 0, acknowledgement: sequence + 1,
-                flags: if tick == 3 { ACK | FIN } else { ACK }, window: 1024,
-                urgent_pointer: 0, options: &[],
-                payload: if tick == 3 { b"b" } else { b"" },
-            }, tick);
+            sockets.connections[0].receive(
+                TcpSegment {
+                    source_port: 22,
+                    destination_port: sockets.entries[0].info.local_port,
+                    sequence: 0,
+                    acknowledgement: sequence + 1,
+                    flags: if tick == 3 { ACK | FIN } else { ACK },
+                    window: 1024,
+                    urgent_pointer: 0,
+                    options: &[],
+                    payload: if tick == 3 { b"b" } else { b"" },
+                },
+                tick,
+            );
         }
         sockets.tcp_transmit(mac, 4, |_| true);
         let mut byte = [0];
@@ -682,15 +707,22 @@ mod tests {
         let mut sockets = SocketTable::<4>::new();
         let fd = sockets.create(3, 1000, 2, 1, 6).unwrap();
         let peer = ([192, 0, 2, 20], 22, [2, 0, 0, 0, 0, 2]);
-        sockets.start_tcp_connect(3, fd, [192, 0, 2, 10], peer, 100, 0).unwrap();
+        sockets
+            .start_tcp_connect(3, fd, [192, 0, 2, 10], peer, 100, 0)
+            .unwrap();
         sockets.connections[0].state = State::Open;
         sockets.connections[0].peer_window = 128;
         sockets.inherit(3, 4).unwrap();
-        sockets.fcntl(4, fd, DescriptorControl::SetNonblocking(true)).unwrap();
+        sockets
+            .fcntl(4, fd, DescriptorControl::SetNonblocking(true))
+            .unwrap();
         assert!(sockets.info(3, fd).unwrap().nonblocking);
         sockets.close(3, fd).unwrap();
         assert_eq!(sockets.create(3, 1000, 2, 1, 6), Ok(fd));
-        assert_eq!(sockets.tcp_write(3, fd, b"x", 1), Err(NetworkError::BadDescriptor));
+        assert_eq!(
+            sockets.tcp_write(3, fd, b"x", 1),
+            Err(NetworkError::BadDescriptor)
+        );
         assert_eq!(sockets.tcp_write(4, fd, b"x", 1), Ok(1));
         sockets.close(4, fd).unwrap();
         assert!(sockets.connections[0].closing);
@@ -702,13 +734,17 @@ mod tests {
         let local = [192, 0, 2, 10];
         let peer = ([192, 0, 2, 20], 22, [2, 0, 0, 0, 0, 2]);
         let fd = sockets.create(3, 1000, 2, 1, 6).unwrap();
-        sockets.start_tcp_connect(3, fd, local, peer, 100, 0).unwrap();
+        sockets
+            .start_tcp_connect(3, fd, local, peer, 100, 0)
+            .unwrap();
         let first_port = sockets.info(3, fd).unwrap().local_port;
         sockets.connections[0].state = State::Open;
         sockets.close(3, fd).unwrap();
 
         let fd = sockets.create(3, 1000, 2, 1, 6).unwrap();
-        sockets.start_tcp_connect(3, fd, local, peer, 200, 1).unwrap();
+        sockets
+            .start_tcp_connect(3, fd, local, peer, 200, 1)
+            .unwrap();
         assert_ne!(sockets.info(3, fd).unwrap().local_port, first_port);
     }
 
@@ -754,7 +790,13 @@ mod tests {
             true
         });
         assert!(retransmitted);
-        connection.receive(TcpSegment { acknowledgement: 3, ..ack }, RETRY_TICKS + 1);
+        connection.receive(
+            TcpSegment {
+                acknowledgement: 3,
+                ..ack
+            },
+            RETRY_TICKS + 1,
+        );
         assert_eq!((connection.next_tx, connection.tx_len), (3, 0));
         assert!(!connection.sent);
     }

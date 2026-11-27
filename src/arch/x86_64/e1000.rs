@@ -4,8 +4,8 @@
 use carlio_os::{
     errors::KernelError,
     net::{
-        ArpPacket, EthernetFrame, Ipv4Packet, UdpDatagram, dns_a_answer, dns_a_query,
-        encode_ipv4_udp, ipv4_next_hop,
+        dns_a_answer, dns_a_query, encode_ipv4_udp, ipv4_next_hop, ArpPacket, EthernetFrame,
+        Ipv4Packet, UdpDatagram,
     },
     pci::PciFunction,
     sync::SpinLock,
@@ -13,7 +13,7 @@ use carlio_os::{
 use core::{
     arch::asm,
     ptr,
-    sync::atomic::{Ordering, compiler_fence},
+    sync::atomic::{compiler_fence, Ordering},
 };
 
 const RX_COUNT: usize = 16;
@@ -453,10 +453,12 @@ fn resolve_neighbor(
 
 pub fn tcp_next_hop(lease: DhcpLease, peer: [u8; 4]) -> Result<[u8; 6], u16> {
     use carlio_os::linux_abi::{EAGAIN, EIO, ENETUNREACH};
-    let next_hop = ipv4_next_hop(lease.address, lease.subnet_mask, lease.router, peer)
-        .ok_or(ENETUNREACH)?;
+    let next_hop =
+        ipv4_next_hop(lease.address, lease.subnet_mask, lease.router, peer).ok_or(ENETUNREACH)?;
     let _controller = CONTROLLER.try_lock().ok_or(EAGAIN)?;
-    resolve_neighbor(lease.address, next_hop).map_err(|_| EIO)?.ok_or(ENETUNREACH)
+    resolve_neighbor(lease.address, next_hop)
+        .map_err(|_| EIO)?
+        .ok_or(ENETUNREACH)
 }
 
 /// Consulta o DNS do DHCP. O chamador deve manter o PIT ativo.
@@ -480,7 +482,10 @@ pub fn resolve_process_dns_a(lease: DhcpLease, name: &str) -> Result<[u8; 4], u1
     let (length, source_port) = prepare_dns_query(name, &mut query)?;
     let mut controller = CONTROLLER.try_lock().ok_or(EAGAIN)?;
     let now = super::idt::uptime_ticks();
-    if controller.next_process_dns_query.is_some_and(|next| now < next) {
+    if controller
+        .next_process_dns_query
+        .is_some_and(|next| now < next)
+    {
         return Err(EAGAIN);
     }
     let answer = exchange_dns_a(lease, &query[..length], source_port);
@@ -576,7 +581,7 @@ fn build_dhcp_frame(
     server: Option<[u8; 4]>,
     frame: &mut [u8; BUFFER_SIZE],
 ) -> Result<usize, KernelError> {
-    use carlio_os::net::{ETHERNET_HEADER_LEN, checksum};
+    use carlio_os::net::{checksum, ETHERNET_HEADER_LEN};
     let bootp = 42;
     frame.fill(0);
     frame[..6].fill(0xff);

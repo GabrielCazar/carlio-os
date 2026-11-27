@@ -10,129 +10,6 @@ pub fn is_descriptor(fd: u64) -> bool {
     (FIRST_FD..FIRST_FD + (DESCRIPTORS as u64)).contains(&fd)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn socketpair_shutdown_shares_state_across_aliases_and_keeps_reverse_stream() {
-        use crate::linux_abi::POLLRDHUP;
-        let mut table = PipeTable::new();
-        let [left, right] = table.socketpair(1, false, false).unwrap().map(u64::from);
-        let alias = table.duplicate(1, left, 0, false).unwrap();
-        table.write(1, left, b"a").unwrap();
-        table.shutdown(1, alias, 1).unwrap();
-        assert_eq!(table.write(1, left, b"x"), Err(EPIPE));
-        assert_eq!(
-            table.poll(1, right, POLLIN | POLLRDHUP),
-            Ok(POLLIN | POLLRDHUP)
-        );
-        let mut byte = [0];
-        assert_eq!(table.read(1, right, &mut byte), Ok(1));
-        assert_eq!(&byte, b"a");
-        assert_eq!(table.read(1, right, &mut byte), Ok(0));
-        assert_eq!(table.write(1, right, b"b"), Ok(1));
-        table.shutdown(1, left, 0).unwrap();
-        assert_eq!(table.write(1, right, b"x"), Err(EPIPE));
-        assert_eq!(table.read(1, alias, &mut byte), Ok(1));
-        assert_eq!(&byte, b"b");
-    }
-
-    #[test]
-    fn socketpair_keeps_independent_streams_and_drains_after_peer_close() {
-        let mut table = PipeTable::new();
-        let [left, right] = table.socketpair(1, false, true).unwrap().map(u64::from);
-        assert!(table.is_socket(1, left));
-        assert_eq!(table.write(1, left, b"L"), Ok(1));
-        assert_eq!(table.write(1, right, b"R"), Ok(1));
-        let mut buffer = [0];
-        assert_eq!(table.read(1, left, &mut buffer), Ok(1));
-        assert_eq!(&buffer, b"R");
-        table.close(1, left).unwrap();
-        assert_eq!(table.poll(1, right, POLLIN), Ok(POLLIN | POLLHUP));
-        assert_eq!(table.read(1, right, &mut buffer), Ok(1));
-        assert_eq!(&buffer, b"L");
-        assert_eq!(table.read(1, right, &mut buffer), Ok(0));
-        assert_eq!(table.write(1, right, b"x"), Err(EPIPE));
-    }
-
-    #[test]
-    fn exact_dup_replaces_only_the_callers_target() {
-        let mut table = PipeTable::new();
-        let [read, write] = table.create(1, false, false).unwrap().map(u64::from);
-        let [other_read, other_write] = table.create(2, false, false).unwrap().map(u64::from);
-        assert_eq!(other_read, read);
-        table.duplicate_to(1, write, 1, true).unwrap();
-        table.duplicate_to(1, read, 1, false).unwrap();
-        table.close(1, read).unwrap();
-        assert_eq!(table.write(1, write, b"a"), Ok(1));
-        assert_eq!(table.read(1, 1, &mut [0]), Ok(1));
-        assert_eq!(table.write(2, other_write, b"b"), Ok(1));
-        let mut output = [0];
-        assert_eq!(table.read(2, other_read, &mut output), Ok(1));
-        assert_eq!(&output, b"b");
-    }
-
-    #[test]
-    fn aliases_share_status_and_keep_the_pipe_open_until_last_close() {
-        use crate::linux_abi::DescriptorControl::*;
-
-        let mut table = PipeTable::new();
-        let [read, write] = table.create(1, false, true).unwrap().map(u64::from);
-        let alias = table.duplicate(1, write, 230, false).unwrap();
-        assert_eq!(alias, 230);
-        assert_eq!(table.duplicate(2, write, 0, false), Err(EBADF));
-        assert_eq!(table.fcntl(1, alias, GetDescriptorFlags), Ok(0));
-        assert_eq!(table.fcntl(1, write, GetDescriptorFlags), Ok(1));
-        table.fcntl(1, alias, SetNonblocking(true)).unwrap();
-        assert_eq!(table.nonblocking(1, write), Ok(true));
-        table.close(1, write).unwrap();
-        assert_eq!(table.poll(1, read, POLLIN), Ok(0));
-        assert_eq!(table.write(1, alias, b"x"), Ok(1));
-        table.close(1, alias).unwrap();
-        assert_eq!(table.poll(1, read, POLLIN), Ok(POLLIN | POLLHUP));
-    }
-
-    #[test]
-    fn pipe_preserves_atomic_writes_and_reports_eof_after_draining() {
-        let mut table = PipeTable::new();
-        let [read, write] = table.create(1, true, false).unwrap().map(u64::from);
-        assert_eq!(table.read(1, read, &mut [0]), Err(EAGAIN));
-        assert_eq!(table.write(2, write, b"x"), Err(EBADF));
-        assert_eq!(table.write(1, write, &[42; CAPACITY - 1]), Ok(CAPACITY - 1));
-        assert_eq!(table.write(1, write, b"ab"), Err(EAGAIN));
-        assert_eq!(table.poll_with_write_size(1, write, POLLOUT, 2), Ok(0));
-        table.close(1, write).unwrap();
-        assert_eq!(table.poll(1, read, POLLIN), Ok(POLLIN | POLLHUP));
-        assert_eq!(table.read(1, read, &mut [0; CAPACITY]), Ok(CAPACITY - 1));
-        assert_eq!(table.read(1, read, &mut [0]), Ok(0));
-    }
-
-    #[test]
-    fn pipe_exec_cleanup_and_broken_reader() {
-        use crate::linux_abi::DescriptorControl;
-        let mut table = PipeTable::new();
-        let [read, write] = table.create(1, false, false).unwrap().map(u64::from);
-        let [exec_read, _] = table.create(1, false, true).unwrap().map(u64::from);
-        table
-            .fcntl(1, read, DescriptorControl::SetCloseOnExec(true))
-            .unwrap();
-        table
-            .fcntl(1, write, DescriptorControl::SetNonblocking(true))
-            .unwrap();
-        assert_eq!(table.nonblocking(1, read), Ok(false));
-        assert_eq!(
-            table.fcntl(1, write, DescriptorControl::GetStatusFlags),
-            Ok(0x801)
-        );
-        table.close_process(1, true);
-        assert_eq!(table.poll(1, exec_read, POLLIN), Err(EBADF));
-        assert_eq!(table.poll(1, read, POLLIN), Err(EBADF));
-        assert_eq!(table.poll(1, write, 0), Ok(POLLERR));
-        assert_eq!(table.write(1, write, b"x"), Err(EPIPE));
-    }
-}
-
 #[derive(Clone, Copy)]
 struct PipeDescriptor {
     owner: u64,
@@ -167,6 +44,12 @@ impl Pipe {
 pub struct PipeTable {
     entries: [Pipe; SLOTS],
     descriptors: [Option<PipeDescriptor>; DESCRIPTORS],
+}
+
+impl Default for PipeTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PipeTable {
@@ -511,5 +394,128 @@ impl PipeTable {
                 self.close_slot(slot);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn socketpair_shutdown_shares_state_across_aliases_and_keeps_reverse_stream() {
+        use crate::linux_abi::POLLRDHUP;
+        let mut table = PipeTable::new();
+        let [left, right] = table.socketpair(1, false, false).unwrap().map(u64::from);
+        let alias = table.duplicate(1, left, 0, false).unwrap();
+        table.write(1, left, b"a").unwrap();
+        table.shutdown(1, alias, 1).unwrap();
+        assert_eq!(table.write(1, left, b"x"), Err(EPIPE));
+        assert_eq!(
+            table.poll(1, right, POLLIN | POLLRDHUP),
+            Ok(POLLIN | POLLRDHUP)
+        );
+        let mut byte = [0];
+        assert_eq!(table.read(1, right, &mut byte), Ok(1));
+        assert_eq!(&byte, b"a");
+        assert_eq!(table.read(1, right, &mut byte), Ok(0));
+        assert_eq!(table.write(1, right, b"b"), Ok(1));
+        table.shutdown(1, left, 0).unwrap();
+        assert_eq!(table.write(1, right, b"x"), Err(EPIPE));
+        assert_eq!(table.read(1, alias, &mut byte), Ok(1));
+        assert_eq!(&byte, b"b");
+    }
+
+    #[test]
+    fn socketpair_keeps_independent_streams_and_drains_after_peer_close() {
+        let mut table = PipeTable::new();
+        let [left, right] = table.socketpair(1, false, true).unwrap().map(u64::from);
+        assert!(table.is_socket(1, left));
+        assert_eq!(table.write(1, left, b"L"), Ok(1));
+        assert_eq!(table.write(1, right, b"R"), Ok(1));
+        let mut buffer = [0];
+        assert_eq!(table.read(1, left, &mut buffer), Ok(1));
+        assert_eq!(&buffer, b"R");
+        table.close(1, left).unwrap();
+        assert_eq!(table.poll(1, right, POLLIN), Ok(POLLIN | POLLHUP));
+        assert_eq!(table.read(1, right, &mut buffer), Ok(1));
+        assert_eq!(&buffer, b"L");
+        assert_eq!(table.read(1, right, &mut buffer), Ok(0));
+        assert_eq!(table.write(1, right, b"x"), Err(EPIPE));
+    }
+
+    #[test]
+    fn exact_dup_replaces_only_the_callers_target() {
+        let mut table = PipeTable::new();
+        let [read, write] = table.create(1, false, false).unwrap().map(u64::from);
+        let [other_read, other_write] = table.create(2, false, false).unwrap().map(u64::from);
+        assert_eq!(other_read, read);
+        table.duplicate_to(1, write, 1, true).unwrap();
+        table.duplicate_to(1, read, 1, false).unwrap();
+        table.close(1, read).unwrap();
+        assert_eq!(table.write(1, write, b"a"), Ok(1));
+        assert_eq!(table.read(1, 1, &mut [0]), Ok(1));
+        assert_eq!(table.write(2, other_write, b"b"), Ok(1));
+        let mut output = [0];
+        assert_eq!(table.read(2, other_read, &mut output), Ok(1));
+        assert_eq!(&output, b"b");
+    }
+
+    #[test]
+    fn aliases_share_status_and_keep_the_pipe_open_until_last_close() {
+        use crate::linux_abi::DescriptorControl::*;
+
+        let mut table = PipeTable::new();
+        let [read, write] = table.create(1, false, true).unwrap().map(u64::from);
+        let alias = table.duplicate(1, write, 230, false).unwrap();
+        assert_eq!(alias, 230);
+        assert_eq!(table.duplicate(2, write, 0, false), Err(EBADF));
+        assert_eq!(table.fcntl(1, alias, GetDescriptorFlags), Ok(0));
+        assert_eq!(table.fcntl(1, write, GetDescriptorFlags), Ok(1));
+        table.fcntl(1, alias, SetNonblocking(true)).unwrap();
+        assert_eq!(table.nonblocking(1, write), Ok(true));
+        table.close(1, write).unwrap();
+        assert_eq!(table.poll(1, read, POLLIN), Ok(0));
+        assert_eq!(table.write(1, alias, b"x"), Ok(1));
+        table.close(1, alias).unwrap();
+        assert_eq!(table.poll(1, read, POLLIN), Ok(POLLIN | POLLHUP));
+    }
+
+    #[test]
+    fn pipe_preserves_atomic_writes_and_reports_eof_after_draining() {
+        let mut table = PipeTable::new();
+        let [read, write] = table.create(1, true, false).unwrap().map(u64::from);
+        assert_eq!(table.read(1, read, &mut [0]), Err(EAGAIN));
+        assert_eq!(table.write(2, write, b"x"), Err(EBADF));
+        assert_eq!(table.write(1, write, &[42; CAPACITY - 1]), Ok(CAPACITY - 1));
+        assert_eq!(table.write(1, write, b"ab"), Err(EAGAIN));
+        assert_eq!(table.poll_with_write_size(1, write, POLLOUT, 2), Ok(0));
+        table.close(1, write).unwrap();
+        assert_eq!(table.poll(1, read, POLLIN), Ok(POLLIN | POLLHUP));
+        assert_eq!(table.read(1, read, &mut [0; CAPACITY]), Ok(CAPACITY - 1));
+        assert_eq!(table.read(1, read, &mut [0]), Ok(0));
+    }
+
+    #[test]
+    fn pipe_exec_cleanup_and_broken_reader() {
+        use crate::linux_abi::DescriptorControl;
+        let mut table = PipeTable::new();
+        let [read, write] = table.create(1, false, false).unwrap().map(u64::from);
+        let [exec_read, _] = table.create(1, false, true).unwrap().map(u64::from);
+        table
+            .fcntl(1, read, DescriptorControl::SetCloseOnExec(true))
+            .unwrap();
+        table
+            .fcntl(1, write, DescriptorControl::SetNonblocking(true))
+            .unwrap();
+        assert_eq!(table.nonblocking(1, read), Ok(false));
+        assert_eq!(
+            table.fcntl(1, write, DescriptorControl::GetStatusFlags),
+            Ok(0x801)
+        );
+        table.close_process(1, true);
+        assert_eq!(table.poll(1, exec_read, POLLIN), Err(EBADF));
+        assert_eq!(table.poll(1, read, POLLIN), Err(EBADF));
+        assert_eq!(table.poll(1, write, 0), Ok(POLLERR));
+        assert_eq!(table.write(1, write, b"x"), Err(EPIPE));
     }
 }

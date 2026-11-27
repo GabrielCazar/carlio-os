@@ -32,6 +32,39 @@ descartável para a prova destrutiva. O NAS em operação tem dois discos montad
 e um dispositivo que reporta 0 B. Preserve a evidência de cada perfil
 diagnóstico e homologue a ISO de distribuição a partir da revisão aprovada.
 
+## Regressão da ISO padrão — 2026-11-27
+
+`cargo fmt --check` e `cargo clippy --offline --locked --all-targets -- -D warnings`
+passaram após aplicar a formatação do projeto, mover os testes de `src/pipe.rs`
+para o fim do módulo e implementar `Default` a partir do construtor existente.
+O build do kernel ainda emite avisos para o import `EBADF` e a função
+`activate_process_address_space`.
+[Formatação, Clippy e SHA-256](logs/beta-gates-20261127-fmt-clippy-iso.txt)
+
+`CARLIO_TEST_PHASE=beta-gates CARGO_NET_OFFLINE=true scripts/test-local-iso.sh`
+passou com 271 testes no host e um ignorado. A suíte inclui a rejeição de
+descritores fechados e o erro `EPIPE` após fechar a ponta de leitura.
+[Host](logs/beta-gates-host-20261127-100916.txt)
+
+| Ambiente | BIOS | UEFI |
+| --- | --- | --- |
+| QEMU/TCG local | [Aprovado](logs/beta-gates-qemu-bios-20261127-100916.log) | [Aprovado](logs/beta-gates-qemu-uefi-20261127-100916.log) |
+| QEMU/KVM no NAS cabeado | [Aprovado](logs/beta-gates-nas-20261127-101234-qemu-kvm-bios.log) | [Aprovado](logs/beta-gates-nas-20261127-101234-qemu-kvm-uefi.log) |
+
+O NAS executou `scripts/test-nas.sh` com `CARLIO_TEST_QEMU_ONLY=1` e
+`CARLIO_TEST_SSH_TARGET=nas-manjaro-cabo`. A VM usou um QCOW2 descartável.
+Os smokes cobrem boot e diagnóstico. A validação física, os serviços
+autenticados e a instalação recuperável continuam como gates de saída.
+[Execução no NAS](logs/beta-gates-nas-20261127-101234.txt)
+
+O build de diagnóstico usou
+`CARLIO_PHYSICAL_TEST=1 CARGO_NET_OFFLINE=true scripts/build-iso.sh`.
+`scripts/qemu-smoke.py --expect-physical-report` confirmou o relatório
+autônomo e a persistência inativa nos dois firmwares em TCG.
+[BIOS](logs/beta-gates-20261127-diagnostico-bios.log) ·
+[UEFI](logs/beta-gates-20261127-diagnostico-uefi.log) ·
+[Imagem e procedimento de coleta](../docs/TESTE-FISICO.md)
+
 ## Provas de arranque da ABI
 
 A primeira execução do Samba parou no nome
