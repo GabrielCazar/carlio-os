@@ -398,3 +398,18 @@ e releitura após remontagem. NAS pendente por indisponibilidade de rota SSH.
 [NAS](logs/bloco3-vfs-faixa-nas-runner.txt)
 
 A escrita do dispatcher Linux continua no overlay.
+
+A leitura por faixa de Hermione captura os bytes solicitados durante a
+verificação do checksum da cópia inteira. Se a cópia primária falhar, tenta
+a redundante sem reparar o disco. Quando as duas falham, zera a faixa que
+seria devolvida e retorna erro. Em host passaram 279 testes e um ficou
+ignorado. Clippy e formatação passaram. A leitura por faixa também passou
+no diagnóstico de armazenamento QEMU local em BIOS e UEFI.
+
+O NAS por Wi-Fi passou no boot BIOS/UEFI e no diagnóstico de escrita,
+remontagem e scrub da revisão anterior à leitura parcial.
+
+[Host](logs/bloco3-vfs-leitura-host.txt) ·
+[QEMU BIOS](logs/bloco3-vfs-leitura-bios.log) ·
+[QEMU UEFI](logs/bloco3-vfs-leitura-uefi.log) ·
+[NAS/KVM, escrita](logs/bloco3-vfs-faixa-wifi-nas-20261127-155045-filesystem-qemu-kvm.log)

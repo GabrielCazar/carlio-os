@@ -521,6 +521,26 @@ impl<D: BlockDevice> crate::vfs::ReadOnlyMountBackend for HermioneVolume<D> {
     }
 
     fn read_file(&mut self, path: &str, output: &mut [u8]) -> Result<usize, crate::vfs::VfsError> {
+        self.read_mount_bytes(path, None, output)
+    }
+
+    fn read_file_range(
+        &mut self,
+        path: &str,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Result<usize, crate::vfs::VfsError> {
+        self.read_mount_bytes(path, Some(offset), output)
+    }
+}
+
+impl<D: BlockDevice> HermioneVolume<D> {
+    fn read_mount_bytes(
+        &mut self,
+        path: &str,
+        range_offset: Option<u64>,
+        output: &mut [u8],
+    ) -> Result<usize, crate::vfs::VfsError> {
         use crate::vfs::VfsError;
         let name = hermione_vfs_name(path)?;
         let entries = self.read_directory().map_err(hermione_vfs_error)?;
@@ -529,20 +549,38 @@ impl<D: BlockDevice> crate::vfs::ReadOnlyMountBackend for HermioneVolume<D> {
             .find(|entry| entry.occupied() && entry.name == name)
             .ok_or(VfsError::NotFound)?;
         let size = entry.size as usize;
-        let output = output.get_mut(..size).ok_or(VfsError::BufferTooSmall)?;
-        // VFS reads never repair the underlying medium, including on a read-only mount.
+        if range_offset.is_none() && output.len() < size {
+            return Err(VfsError::BufferTooSmall);
+        }
+        let offset = range_offset.unwrap_or(0);
+        if offset >= u64::from(entry.size) || output.is_empty() {
+            return Ok(0);
+        }
+        let offset = usize::try_from(offset).map_err(|_| VfsError::FileTooLarge)?;
+        let amount = (size - offset).min(output.len());
+        let output = &mut output[..amount];
+        // Capture the requested bytes during the same pass that checks their copy.
         for start in [entry.start, entry.mirror_start] {
             let result = (|| {
-                for (index, chunk) in output.chunks_mut(SECTOR_SIZE).enumerate() {
+                let mut checksum = !0u32;
+                for index in 0..size.div_ceil(SECTOR_SIZE) {
                     let mut sector = [0; SECTOR_SIZE];
                     self.device
                         .read_sector(u64::from(start) + index as u64, &mut sector)?;
-                    chunk.copy_from_slice(&sector[..chunk.len()]);
+                    let from = index * SECTOR_SIZE;
+                    let used = SECTOR_SIZE.min(size - from);
+                    checksum = crc32_update(checksum, &sector[..used]);
+                    let first = from.max(offset);
+                    let last = (from + used).min(offset + amount);
+                    if first < last {
+                        output[first - offset..last - offset]
+                            .copy_from_slice(&sector[first - from..last - from]);
+                    }
                 }
-                Ok::<_, crate::block::BlockError>(())
+                Ok::<_, crate::block::BlockError>(!checksum)
             })();
-            if result.is_ok() && crc32(output) == entry.checksum {
-                return Ok(size);
+            if result == Ok(entry.checksum) {
+                return Ok(amount);
             }
         }
         output.fill(0);
@@ -841,6 +879,40 @@ mod tests {
         assert_eq!(remounted.read_file("range", &mut output), Ok(517));
         assert_eq!(&output[..511], &[1; 511]);
         assert_eq!(&output[511..], &[2, 3, 1, 0, 0, 4]);
+        let mut range = [0; 6];
+        assert_eq!(
+            crate::vfs::ReadOnlyMountBackend::read_file_range(
+                &mut remounted,
+                "/range",
+                511,
+                &mut range,
+            ),
+            Ok(6)
+        );
+        assert_eq!(range, [2, 3, 1, 0, 0, 4]);
+    }
+
+    #[test]
+    fn mounted_range_rejects_corruption_outside_the_requested_bytes() {
+        use crate::vfs::{ReadOnlyMountBackend, VfsError};
+
+        let mut volume = HermioneVolume::format(disk()).unwrap();
+        volume.write_file("range", &[1; 514]).unwrap();
+        let entry = volume.read_directory().unwrap()[0];
+        let mut device = volume.into_device();
+        device.sectors[entry.start as usize][0] ^= 1;
+        let mut volume = HermioneVolume::mount(device).unwrap();
+        let mut output = [0xff; 3];
+        assert_eq!(volume.read_file_range("/range", 512, &mut output), Ok(2));
+        assert_eq!(output, [1, 1, 0xff]);
+        let mut device = volume.into_device();
+        device.sectors[entry.mirror_start as usize][0] ^= 1;
+        let mut volume = HermioneVolume::mount(device).unwrap();
+        assert_eq!(
+            volume.read_file_range("/range", 512, &mut output),
+            Err(VfsError::Io)
+        );
+        assert_eq!(output, [0, 0, 0xff]);
     }
 
     #[test]

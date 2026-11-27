@@ -457,9 +457,9 @@ pub unsafe fn disposable_filesystem_test() -> Result<(), KernelError> {
     let mount = vfs.mount_for(PATH).ok_or(KernelError::ControllerError)?;
     let backend = drivers.for_mount(mount).map_err(vfs_error)?;
     let count = vfs
-        .read_mounted_file(PATH, context, backend, &mut output)
+        .read_mounted_file_range(PATH, context, backend, 1, &mut output)
         .map_err(vfs_error)?;
-    if &output[..count] != expected {
+    if &output[..count] != &expected[1..] {
         return Err(KernelError::ControllerError);
     }
     vfs.unmount_registered("/", root, &mut drivers)
