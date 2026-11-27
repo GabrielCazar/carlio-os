@@ -40,5 +40,10 @@ identidades sintéticas. No host Unix, o diagnóstico separado de checkpoint
 do Pegasus DS recupera contas e papéis e preserva a versão publicada na
 presença de uma gravação parcial. A persistência transacional do serviço e
 a recuperação no CarlioOS ainda precisam de homologação. LDAP em rede,
-TLS/Kerberos, NSS/PAM, dircache e replicação continuam pendentes. Consulte o
-[contrato da ABI](KERNEL_ABI.md) e o [protocolo de dircache](DIRCACHE_PROTOCOL.md).
+TLS/Kerberos, NSS/PAM e replicação continuam pendentes.
+
+O `pegasusd --dircache` teve uma prova de desenvolvimento separada em CPL3,
+com ELF estático assinado, conta dedicada e consultas de identidade por
+socket local. A homologação exige repetir a prova com revisões fixadas
+do daemon e do kernel. Consulte o [relatório de validação](../reports/validacao-dircache.md),
+o [contrato da ABI](KERNEL_ABI.md) e o [protocolo de dircache](DIRCACHE_PROTOCOL.md).

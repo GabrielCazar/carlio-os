@@ -92,4 +92,6 @@ preservam o ticket e os limites de v1. O modo `pegasusd --dircache`
 serve uma consulta por conexão com uma tabela POSIX provisionada e TTL zero.
 O fechamento do socket aceito preserva uma resposta já enfileirada para
 leitura. A revogação do listener invalida as respostas ainda não consumidas.
-A ponte NSS e a homologação do executável assinado no NAS/KVM seguem pendentes.
+A prova de desenvolvimento com ELF assinado passou em QEMU BIOS e UEFI
+local e no NAS/KVM. A ponte NSS e a homologação de uma revisão fixada para
+distribuição seguem pendentes. [Relatório de validação](../reports/validacao-dircache.md)

@@ -628,7 +628,10 @@ O contrato versionado proposto para integração do pegasusDS está em
 [`KERNEL_ABI.md`](KERNEL_ABI.md), com dircache, auditoria e threat model em
 documentos próprios. A crate local `libcarlio` ainda não tem transporte de
 syscall e a fase permanece aberta; estado e gates em
-[`fase-5-pegasusds.md`](../reports/fase-5-pegasusds.md).
+[`fase-5-pegasusds.md`](../reports/fase-5-pegasusds.md). O dircache opt-in
+respondeu consultas locais em CPL3 em uma prova de desenvolvimento em
+BIOS e UEFI. A homologação da integração com revisões publicadas continua
+aberta. [Evidências do perfil de serviço](../reports/validacao-dircache.md)
 
 Implementar a ABI necessária por fatias: ELF dinâmico x86_64, syscalls e
 semântica de processos, sinais, `mmap`, `clone`, `futex`, threads, relógio,

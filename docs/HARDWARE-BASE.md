@@ -34,7 +34,7 @@ mas o adaptador foi identificado em `/sys/bus/usb/devices/1-1.4` como Realtek
 NAS**. Compatibilidade física CarlioOS **não validada**: não foi feito boot
 direto nem I/O em discos reais. Os testes anteriores em QEMU/KVM usam
 dispositivos virtuais e não substituem validação de driver físico. Evidência
-sanitizada: [coleta](logs/inventario-hardware-nas-20261115.txt).
+sanitizada: [coleta](../reports/logs/inventario-hardware-nas-20261115.txt).
 
 ## Drivers necessários
 

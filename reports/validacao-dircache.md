@@ -50,7 +50,7 @@ O disco descartável forneceu a conta UID 1000 e a tabela de leitura
 
 | Ambiente | Firmware | Resultado com 4 vCPUs |
 | --- | --- | --- |
-| Host, QEMU TCG | BIOS e UEFI | 6 consultas e 2 ciclos de início e parada por firmware |
+| Host, QEMU TCG | [BIOS](logs/pegasusd-perfil-desenvolvimento-bios.log) e [UEFI](logs/pegasusd-perfil-desenvolvimento-uefi.log) | 6 consultas e 2 ciclos de início e parada por firmware |
 | NAS Manjaro, QEMU KVM | BIOS e UEFI | 6 consultas e 2 ciclos de início e parada por firmware |
 
 Em cada VM, o console recusou o lançamento em primeiro plano e o
@@ -66,3 +66,17 @@ O perfil usa as cotas comuns de memória e o escalonador compartilhado.
 Ficam em aberto a homologação para distribuição, o listener LDAP com
 TLS, a persistência transacional do diretório e NSS/PAM. Consulte os
 [diagramas do perfil de serviço](../docs/PEGASUSD-ISOLAMENTO.md).
+
+## Revalidação do host — 2026-11-27
+
+`cargo test --offline --locked --workspace --all-targets --features dircache`
+passou no CarlIO OS `abab0a7` com 271 testes e um ignorado.
+[Log do host](logs/dircache-revalidacao-20261127-host.txt)
+
+Em uma extração limpa do Pegasus DS `51d72ef`, o comando
+`cargo +stable build --offline --locked --release -p pegasusd --features dircache`
+falhou porque o manifesto versionado ainda carece da feature usada pela prova.
+A reprodução exige uma revisão do Pegasus DS
+que contenha essa feature e uma imagem do CarlIO OS de revisão identificada.
+As provas em BIOS, UEFI e NAS descritas acima são do ciclo anterior.
+[Log do build do Pegasus DS](logs/pegasusd-51d72ef-build-dircache-20261127.txt)

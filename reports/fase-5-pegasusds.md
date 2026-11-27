@@ -40,6 +40,23 @@ logo não se deve expor serviço de rede.
 **Estado:** fase aberta. Nenhum critério de aceite funcional do pegasusDS está
 fechado. Não houve publicação em registry interno nem alteração de boot.
 
+### Correção — estado do dircache para Pegasus DS — 2026-11-27
+
+O inventário de 18/11 precede a execução do daemon em CPL3. A prova de
+desenvolvimento validou o socket local, a recusa de operações fora do
+perfil e a liberação do endpoint na parada. A documentação da integração,
+do protocolo e do roadmap agora aponta para as evidências por ambiente.
+
+O comando `cargo test --offline --locked --workspace --all-targets --features dircache`
+passou no host. BIOS e UEFI locais têm logs da prova de desenvolvimento
+anterior. A prova anterior em NAS/KVM continua registrada no relatório de
+validação. Hardware físico e reprodução com revisões publicadas seguem
+pendentes.
+[Host](logs/dircache-revalidacao-20261127-host.txt) ·
+[BIOS](logs/pegasusd-perfil-desenvolvimento-bios.log) ·
+[UEFI](logs/pegasusd-perfil-desenvolvimento-uefi.log) ·
+[Relatório da integração](validacao-dircache.md)
+
 ## Próximos incrementos
 
 1. Corrigir e provar CR3/CPL3/RSP0 e preempção em BSP/APs, BIOS/UEFI e NAS/KVM.
