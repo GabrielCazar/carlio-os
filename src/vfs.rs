@@ -27,6 +27,9 @@ pub enum FilesystemType {
 /// Cada backend valida seus metadados e permanece dono do dispositivo de bloco.
 pub trait ReadOnlyMountBackend {
     fn filesystem_type(&self) -> FilesystemType;
+    fn writable(&mut self) -> Option<&mut dyn WritableMountBackend> {
+        None
+    }
     fn read_file(&mut self, path: &str, output: &mut [u8]) -> Result<usize, VfsError>;
 
     fn metadata(&mut self, _path: &str) -> Result<MountMetadata, VfsError> {
@@ -46,6 +49,74 @@ pub trait ReadOnlyMountBackend {
         } else {
             Err(VfsError::NotFound)
         }
+    }
+}
+
+/// Operations for a writable mounted filesystem. A replacement must either
+/// commit the complete new file or return an error according to the driver's
+/// recovery contract. Authorization and mount policy belong to the VFS.
+pub trait WritableMountBackend: ReadOnlyMountBackend {
+    fn replace_file(&mut self, path: &str, data: &[u8]) -> Result<(), VfsError>;
+    fn write_file_range(&mut self, path: &str, offset: u64, data: &[u8])
+        -> Result<usize, VfsError>;
+    fn sync(&mut self) -> Result<(), VfsError>;
+}
+
+/// A bounded registry of opened filesystem drivers, keyed by mount source.
+/// The registry owner must keep a source registered while its mount is live.
+pub struct DriverRegistry<D, const N: usize> {
+    drivers: [Option<(&'static str, D)>; N],
+}
+
+impl<D: ReadOnlyMountBackend, const N: usize> DriverRegistry<D, N> {
+    pub const fn new() -> Self {
+        Self {
+            drivers: [const { None }; N],
+        }
+    }
+
+    pub fn register(&mut self, source: &'static str, driver: D) -> Result<(), VfsError> {
+        if !valid_mount_source(source) {
+            return Err(VfsError::InvalidMountPath);
+        }
+        if self.get(source).is_some() {
+            return Err(VfsError::AlreadyExists);
+        }
+        let slot = self
+            .drivers
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .ok_or(VfsError::MountTableFull)?;
+        *slot = Some((source, driver));
+        Ok(())
+    }
+
+    pub fn get(&self, source: &str) -> Option<&D> {
+        self.drivers
+            .iter()
+            .flatten()
+            .find(|(name, _)| *name == source)
+            .map(|(_, driver)| driver)
+    }
+
+    pub fn get_mut(&mut self, source: &str) -> Option<&mut D> {
+        self.drivers
+            .iter_mut()
+            .flatten()
+            .find(|(name, _)| *name == source)
+            .map(|(_, driver)| driver)
+    }
+
+    pub fn for_mount(&mut self, mount: MountInfo<'_>) -> Result<&mut D, VfsError> {
+        self.get_mut(mount.source)
+            .filter(|driver| driver.filesystem_type() == mount.filesystem)
+            .ok_or(VfsError::NotMounted)
+    }
+}
+
+impl<D: ReadOnlyMountBackend, const N: usize> Default for DriverRegistry<D, N> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -205,6 +276,9 @@ pub enum VfsError {
     NotMounted,
     MountDenied,
     InvalidMountPath,
+    CrossDevice,
+    ReadOnly,
+    Io,
 }
 
 #[derive(Clone, Copy)]
@@ -544,11 +618,7 @@ impl<const N: usize> Vfs<N> {
         if credentials.uid != 0 {
             return Err(VfsError::MountDenied);
         }
-        if !valid_mount_path(target)
-            || source.is_empty()
-            || source.len() >= MOUNT_SOURCE_MAX
-            || source.bytes().any(|b| b.is_ascii_control())
-        {
+        if !valid_mount_path(target) || !valid_mount_source(source) {
             return Err(VfsError::InvalidMountPath);
         }
         let target_index = self.resolve(target, AccessContext::new(credentials, &[], 0))?;
@@ -575,6 +645,145 @@ impl<const N: usize> Vfs<N> {
         slot.options = options;
         slot.occupied = true;
         Ok(())
+    }
+
+    pub fn mount_registered<D: ReadOnlyMountBackend, const M: usize>(
+        &mut self,
+        source: &str,
+        target: &str,
+        options: MountOptions,
+        credentials: Credentials,
+        drivers: &mut DriverRegistry<D, M>,
+    ) -> Result<(), VfsError> {
+        if credentials.uid != 0 {
+            return Err(VfsError::MountDenied);
+        }
+        let driver = drivers.get_mut(source).ok_or(VfsError::NotMounted)?;
+        if !options.read_only && driver.writable().is_none() {
+            return Err(VfsError::ReadOnly);
+        }
+        self.mount(
+            source,
+            target,
+            driver.filesystem_type(),
+            options,
+            credentials,
+        )
+    }
+
+    pub fn replace_mounted_file<D: ReadOnlyMountBackend, const M: usize>(
+        &self,
+        path: &str,
+        context: AccessContext<'_>,
+        drivers: &mut DriverRegistry<D, M>,
+        data: &[u8],
+    ) -> Result<(), VfsError> {
+        self.mutate_mounted_file(path, context, drivers, |backend, relative| {
+            backend.replace_file(relative, data)
+        })
+    }
+
+    pub fn write_mounted_file_range<D: ReadOnlyMountBackend, const M: usize>(
+        &self,
+        path: &str,
+        context: AccessContext<'_>,
+        drivers: &mut DriverRegistry<D, M>,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<usize, VfsError> {
+        self.mutate_mounted_file(path, context, drivers, |backend, relative| {
+            backend.write_file_range(relative, offset, data)
+        })
+    }
+
+    fn mutate_mounted_file<D: ReadOnlyMountBackend, const M: usize, T>(
+        &self,
+        path: &str,
+        context: AccessContext<'_>,
+        drivers: &mut DriverRegistry<D, M>,
+        operation: impl FnOnce(&mut dyn WritableMountBackend, &str) -> Result<T, VfsError>,
+    ) -> Result<T, VfsError> {
+        let mount = self.mount_for(path).ok_or(VfsError::NotMounted)?;
+        if mount.options.read_only {
+            return Err(VfsError::ReadOnly);
+        }
+        let driver = drivers.for_mount(mount)?;
+        let relative = self.mounted_path(path, context, driver)?;
+        if relative == "/" {
+            return Err(VfsError::IsDirectory);
+        }
+        match driver.metadata(relative) {
+            Ok(metadata) if metadata.kind == NodeKind::Directory => {
+                return Err(VfsError::IsDirectory)
+            }
+            Ok(metadata) if !metadata.permits(context, Access::WRITE) => {
+                return Err(VfsError::PermissionDenied)
+            }
+            Ok(_) => {}
+            Err(VfsError::NotFound) => {
+                let (parent, _) = relative.rsplit_once('/').ok_or(VfsError::InvalidPath)?;
+                let parent = if parent.is_empty() { "/" } else { parent };
+                let metadata = driver.metadata(parent)?;
+                if metadata.kind != NodeKind::Directory {
+                    return Err(VfsError::NotDirectory);
+                }
+                if !metadata.permits(context, Access(Access::WRITE.0 | Access::EXECUTE.0)) {
+                    return Err(VfsError::PermissionDenied);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        operation(driver.writable().ok_or(VfsError::ReadOnly)?, relative)
+    }
+
+    pub fn sync_registered_mount<D: ReadOnlyMountBackend, const M: usize>(
+        &self,
+        target: &str,
+        credentials: Credentials,
+        drivers: &mut DriverRegistry<D, M>,
+    ) -> Result<(), VfsError> {
+        if credentials.uid != 0 {
+            return Err(VfsError::MountDenied);
+        }
+        let mount = self
+            .mount_for(target)
+            .filter(|mount| mount.path == target)
+            .ok_or(VfsError::NotMounted)?;
+        let driver = drivers.for_mount(mount)?;
+        if mount.options.read_only {
+            return Ok(());
+        }
+        driver.writable().ok_or(VfsError::ReadOnly)?.sync()
+    }
+
+    pub fn sync_writable_mounts<D: ReadOnlyMountBackend, const M: usize>(
+        &self,
+        drivers: &mut DriverRegistry<D, M>,
+    ) -> Result<(), VfsError> {
+        let mut outcome = Ok(());
+        for entry in self
+            .mounts
+            .iter()
+            .filter(|entry| entry.occupied && !entry.options.read_only)
+        {
+            let result = core::str::from_utf8(&entry.path[..entry.path_len as usize])
+                .map_err(|_| VfsError::InvalidPath)
+                .and_then(|target| {
+                    self.sync_registered_mount(target, Credentials { uid: 0, gid: 0 }, drivers)
+                });
+            outcome = outcome.and(result);
+        }
+        outcome
+    }
+
+    pub fn unmount_registered<D: ReadOnlyMountBackend, const M: usize>(
+        &mut self,
+        target: &str,
+        credentials: Credentials,
+        drivers: &mut DriverRegistry<D, M>,
+    ) -> Result<(), VfsError> {
+        self.sync_registered_mount(target, credentials, drivers)?;
+        self.unmount(target, credentials)
     }
 
     pub fn unmount(&mut self, target: &str, credentials: Credentials) -> Result<(), VfsError> {
@@ -696,9 +905,6 @@ impl<const N: usize> Vfs<N> {
         let mount = self.mount_for(path).ok_or(VfsError::NotMounted)?;
         if mount.filesystem != backend.filesystem_type() {
             return Err(VfsError::InvalidMountPath);
-        }
-        if !mount.options.read_only {
-            return Err(VfsError::PermissionDenied);
         }
         let mount_node = self.resolve(mount.path, context)?;
         self.check_node_access(mount_node, context, Access::EXECUTE)?;
@@ -1381,6 +1587,12 @@ fn snapshot_crc(bytes: &[u8]) -> u32 {
     !crc
 }
 
+fn valid_mount_source(source: &str) -> bool {
+    !source.is_empty()
+        && source.len() < MOUNT_SOURCE_MAX
+        && !source.bytes().any(|byte| byte.is_ascii_control())
+}
+
 fn valid_mount_path(path: &str) -> bool {
     if path == "/" {
         return true;
@@ -1461,6 +1673,52 @@ mod tests {
             output[..2].copy_from_slice(b"oi");
             Ok(2)
         }
+    }
+
+    #[test]
+    fn registered_mount_requires_exact_source_and_respects_driver_access() {
+        let mut vfs = Vfs::<4>::new();
+        let mut drivers = DriverRegistry::<_, 2>::new();
+        drivers.register("/dev/a", TestReadBackend).unwrap();
+        assert_eq!(
+            drivers.register("/dev/a", TestReadBackend),
+            Err(VfsError::AlreadyExists)
+        );
+        assert_eq!(
+            vfs.mount_registered("/dev/b", "/", MountOptions::DEFAULT, ROOT, &mut drivers),
+            Err(VfsError::NotMounted)
+        );
+        assert_eq!(
+            vfs.mount_registered("/dev/a", "/", MountOptions::DEFAULT, ROOT, &mut drivers),
+            Err(VfsError::ReadOnly)
+        );
+        let read_only = MountOptions {
+            read_only: true,
+            ..MountOptions::DEFAULT
+        };
+        assert_eq!(
+            vfs.mount_registered("/dev/a", "/", read_only, BOB, &mut drivers),
+            Err(VfsError::MountDenied)
+        );
+        vfs.mount_registered("/dev/a", "/", read_only, ROOT, &mut drivers)
+            .unwrap();
+        let context = AccessContext::new(ROOT, &[], 0);
+        let mount = vfs.mount_for("/hello").unwrap();
+        let mut output = [0; 2];
+        assert_eq!(
+            vfs.read_mounted_file(
+                "/hello",
+                context,
+                drivers.for_mount(mount).unwrap(),
+                &mut output
+            ),
+            Ok(2)
+        );
+        assert_eq!(&output, b"oi");
+        assert_eq!(
+            vfs.replace_mounted_file("/hello", context, &mut drivers, b"x"),
+            Err(VfsError::ReadOnly)
+        );
     }
 
     #[test]

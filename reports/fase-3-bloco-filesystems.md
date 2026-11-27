@@ -378,3 +378,23 @@ filesystems no boot normal.
 - Hermione permanece formato experimental incompatível com v2 e não deve
   receber dados reais. A montagem normal, cifra, árvore de diretórios e
   redundância além do espelho local seguem pendentes.
+
+## Escrita por faixa em driver montado (2026-11-27)
+
+O VFS autoriza a operação no mount e delega a faixa ao driver registrado.
+Hermione preserva ambas as cópias anteriores até o commit, copia por setor
+os bytes que ficam fora da faixa e preenche com zeros o espaço até o novo
+fim de arquivo. O teste de host cobre cruzamento de setores, extensão,
+overflow e releitura após remontagem.
+
+`cargo fmt --check`, Clippy e 278 testes de host passaram. Um teste ficou
+ignorado. O QEMU local em BIOS e UEFI passou no boot padrão e, com
+`storage-test`, na gravação pelo VFS, recusa em montagem somente leitura
+e releitura após remontagem. NAS pendente por indisponibilidade de rota SSH.
+
+[Host](logs/bloco3-vfs-faixa-host-20261127-154722.txt) ·
+[AHCI BIOS](logs/bloco3-vfs-faixa-bios.log) ·
+[AHCI UEFI](logs/bloco3-vfs-faixa-uefi.log) ·
+[NAS](logs/bloco3-vfs-faixa-nas-runner.txt)
+
+A escrita do dispatcher Linux continua no overlay.

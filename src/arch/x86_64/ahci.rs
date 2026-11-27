@@ -426,25 +426,70 @@ pub unsafe fn disposable_disk_test() -> Result<(), KernelError> {
 
 #[cfg(feature = "storage-test")]
 pub unsafe fn disposable_filesystem_test() -> Result<(), KernelError> {
-    use carlio_os::hermione::HermioneVolume;
+    use carlio_os::{
+        hermione::HermioneVolume,
+        vfs::{AccessContext, Credentials, DriverRegistry, MountOptions, Vfs, VfsError},
+    };
 
-    let _controller = unsafe { CONTROLLER }.ok_or(KernelError::DeviceNotFound)?;
+    const SOURCE: &str = "/dev/ahci-teste";
+    const PATH: &str = "/teste.txt";
+    let root = Credentials { uid: 0, gid: 0 };
+    let context = AccessContext::new(root, &[], 0);
+    let io_error = |_| KernelError::ControllerError;
+    let vfs_error = |_| KernelError::ControllerError;
     let disk = block_device()?;
     super::write("Hermione: formatando superbloco/diretorio...\r\n");
-    let mut volume = HermioneVolume::format(disk).map_err(|_| KernelError::ControllerError)?;
+    let volume = HermioneVolume::format(disk).map_err(io_error)?;
+    let mut drivers = DriverRegistry::<_, 1>::new();
+    drivers.register(SOURCE, volume).map_err(vfs_error)?;
+    let mut vfs = Vfs::<1>::new();
     let expected = b"Hermione persistiu no disco QEMU descartavel.";
+    vfs.mount_registered(SOURCE, "/", MountOptions::DEFAULT, root, &mut drivers)
+        .map_err(vfs_error)?;
     super::write("Hermione: gravando arquivo...\r\n");
-    volume
-        .write_file("teste.txt", expected)
-        .map_err(|_| KernelError::ControllerError)?;
-    let disk = volume.into_device();
-    super::write("Hermione: remontando volume...\r\n");
-    let mut volume = HermioneVolume::mount(disk).map_err(|_| KernelError::ControllerError)?;
+    vfs.replace_mounted_file(PATH, context, &mut drivers, b"estado anterior")
+        .map_err(vfs_error)?;
+    vfs.write_mounted_file_range(PATH, context, &mut drivers, 0, expected)
+        .map_err(vfs_error)?;
+    vfs.sync_registered_mount("/", root, &mut drivers)
+        .map_err(vfs_error)?;
     let mut output = [0; 64];
+    let mount = vfs.mount_for(PATH).ok_or(KernelError::ControllerError)?;
+    let backend = drivers.for_mount(mount).map_err(vfs_error)?;
+    let count = vfs
+        .read_mounted_file(PATH, context, backend, &mut output)
+        .map_err(vfs_error)?;
+    if &output[..count] != expected {
+        return Err(KernelError::ControllerError);
+    }
+    vfs.unmount_registered("/", root, &mut drivers)
+        .map_err(vfs_error)?;
+    vfs.mount_registered(
+        SOURCE,
+        "/",
+        MountOptions {
+            read_only: true,
+            ..MountOptions::DEFAULT
+        },
+        root,
+        &mut drivers,
+    )
+    .map_err(vfs_error)?;
+    if vfs.replace_mounted_file(PATH, context, &mut drivers, b"recusado") != Err(VfsError::ReadOnly)
+    {
+        return Err(KernelError::ControllerError);
+    }
+    if vfs.write_mounted_file_range(PATH, context, &mut drivers, 1, b"x") != Err(VfsError::ReadOnly)
+    {
+        return Err(KernelError::ControllerError);
+    }
+    let disk = block_device()?;
+    super::write("Hermione: remontando volume...\r\n");
+    let mut volume = HermioneVolume::mount(disk).map_err(io_error)?;
     super::write("Hermione: lendo e validando checksum...\r\n");
     let count = volume
         .read_file("teste.txt", &mut output)
-        .map_err(|_| KernelError::ControllerError)?;
+        .map_err(io_error)?;
     if &output[..count] != expected {
         return Err(KernelError::ControllerError);
     }
@@ -452,6 +497,7 @@ pub unsafe fn disposable_filesystem_test() -> Result<(), KernelError> {
     if scrub.files_verified != 1 || scrub.copies_repaired != 0 {
         return Err(KernelError::ControllerError);
     }
+    super::write("VFS: driver registrado, escrita, flush, proteção somente leitura e remontagem verificados.\r\n");
     Ok(())
 }
 
