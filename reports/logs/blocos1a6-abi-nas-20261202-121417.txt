@@ -1,0 +1,5 @@
+Formatting '/tmp/carlioos-test.aFbX0jSH3Q/bios.qcow2', fmt=qcow2 cluster_size=65536 extended_l2=off compression_type=zlib size=42949672960 lazy_refcounts=off refcount_bits=16
+Formatting '/tmp/carlioos-test.aFbX0jSH3Q/uefi.qcow2', fmt=qcow2 cluster_size=65536 extended_l2=off compression_type=zlib size=42949672960 lazy_refcounts=off refcount_bits=16
+Modo QEMU: compilação e testes Cargo no NAS omitidos.
+SIGALRM e EINTR verificados em CPL3. Log: /tmp/carlioos-test.aFbX0jSH3Q/qemu-kvm-bios.log
+SIGALRM e EINTR verificados em CPL3. Log: /tmp/carlioos-test.aFbX0jSH3Q/qemu-kvm-uefi.log
