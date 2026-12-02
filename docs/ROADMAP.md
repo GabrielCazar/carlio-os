@@ -193,6 +193,12 @@ reaper ao registro de VM, ainda fixo no backend. Stress sustentado e ownership
 direto dos objetos continuam abertos; evidências no relatório da
 [Fase 2](../reports/fase-2-memoria-execucao.md).
 
+Aceite virtual da fase 2 (2026-12-02). O teste dedicado confirmou preempção
+CPL3 na mesma CPU entre dois espaços de endereçamento. O stress passou com
+quatro vCPUs em QEMU local e NAS/KVM, incluindo isolamento de faltas, ACKs de
+TLB e recuperação de frames. A validação física permanece aberta.
+[Relatório da fase](../reports/fase-2-memoria-execucao.md).
+
 **Meta de capacidade do kernel:** suportar até 32 GiB de RAM física instalada,
 incluindo alocação e mapeamento de frames acima de 4 GiB. O bitmap e os contadores
 devem cobrir esse limite sem truncamento; memória acima do limite configurado

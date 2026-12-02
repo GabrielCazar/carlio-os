@@ -45,6 +45,8 @@ def main() -> int:
                         help="imagem de disco anexada ao AHCI; escrita fica em snapshot temporário")
     parser.add_argument("--expect-disk-exec", action="store_true",
                         help="exige saída do ELF CPL3 carregado do disco por execve")
+    parser.add_argument("--expect-process-preemption", action="store_true",
+                        help="exige preempção CPL3 entre espaços de endereçamento na mesma CPU")
     parser.add_argument("--expect-linux-uname", action="store_true",
                         help="exige que um uname com glibc escreva Linux no serial")
     parser.add_argument("--expect-openssh", nargs="?", const="version", choices=("version", "config", "listen", "banner"),
@@ -72,6 +74,8 @@ def main() -> int:
         parser.error("use apenas um entre --herm-image e --disk-image")
     if args.expect_disk_exec and not args.disk_image:
         parser.error("--expect-disk-exec exige --disk-image")
+    if args.expect_process_preemption and not args.disk_image:
+        parser.error("--expect-process-preemption exige --disk-image")
     if args.expect_linux_uname and not args.disk_image:
         parser.error("--expect-linux-uname exige --disk-image")
     if args.expect_openssh and not args.disk_image:
@@ -172,7 +176,9 @@ def main() -> int:
         ("Processador parado.".encode(), None),
     )
     application_result = None
-    if args.expect_pegasus:
+    if args.expect_process_preemption:
+        application_result = b"SMP CPL3: preempcao por timer entre dois CR3 verificada"
+    elif args.expect_pegasus:
         application_result = "Pegasus DS: operações locais de diretório verificadas.".encode()
     elif args.expect_package_version:
         application_result = {"smbd": b"Version ", "pacman": b"Pacman v"}[args.expect_package_version]
@@ -287,6 +293,10 @@ def main() -> int:
             or b"Runtime: prova de execve encerrou com status=0." not in output):
         sys.stderr.write(f"Saída ou status zero do uname Linux ausente. Log: {args.log}\n")
         return 1
+
+    if args.expect_process_preemption:
+        print(f"Preempção CPL3 e isolamento de dois CR3 verificados. Log: {args.log}")
+        return 0
 
     if args.expect_pegasus:
         print(f"Operações locais do Pegasus DS em CPL3 concluídas com status zero. Log: {args.log}")

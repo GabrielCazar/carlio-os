@@ -6091,18 +6091,18 @@ static SYSCALL_STACK_PEAK: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2]
 #[cfg(target_os = "none")]
 pub(crate) fn process_probe_result() -> u64 {
     let ap_mask = secondary_cpu_mask();
-    let mut vm_stress_passed = false;
-    let wait_ticks = if cfg!(feature = "smp-stress-test") {
-        4500
-    } else {
-        1000
-    };
-    for _ in 0..wait_ticks {
-        if AP_VM_STRESS_MUNMAPS
+    let mut workload_complete = false;
+    // TCG may deschedule either vCPU under host contention. End the probe
+    // only after witnessing both the workload and overlap, or a finite timeout.
+    for _ in 0..45 * idt::TICK_RATE_HZ {
+        let cycles_complete = AP_VM_STRESS_MUNMAPS
             .iter()
-            .all(|count| count.load(Ordering::Acquire) >= AP_VM_STRESS_TARGET)
+            .all(|count| count.load(Ordering::Acquire) >= AP_VM_STRESS_TARGET);
+        if cycles_complete
+            && AP_CPL3_OVERLAP_PASSED.load(Ordering::Acquire)
+            && AP_CPL3_CPU_MASK.load(Ordering::Acquire).count_ones() >= 2
         {
-            vm_stress_passed = true;
+            workload_complete = true;
             break;
         }
         if !idt::wait_ticks(1) {
@@ -6110,16 +6110,14 @@ pub(crate) fn process_probe_result() -> u64 {
         }
     }
     AP_CPL3_STOP.store(
-        !cfg!(feature = "smp-stress-test") || !vm_stress_passed,
+        !cfg!(feature = "smp-stress-test") || !workload_complete,
         Ordering::Release,
     );
     let mut ap_probe_passed = false;
-    for _ in 0..200 {
+    for _ in 0..10 * idt::TICK_RATE_HZ {
         let active = AP_CPL3_CPU_MASK.load(Ordering::Acquire);
         let idle = AP_CPL3_IDLE_MASK.load(Ordering::Acquire);
-        if vm_stress_passed
-            && AP_CPL3_OVERLAP_PASSED.load(Ordering::Acquire)
-            && active.count_ones() >= 2
+        if workload_complete
             // Only the APs that ran these tasks have an idle transition to
             // report. The reaper barrier checks every online AP separately.
             && idle & active == active
@@ -6176,6 +6174,10 @@ pub(crate) fn process_probe_result() -> u64 {
         write_usize(AP_VM_STRESS_MUNMAPS[0].load(Ordering::Acquire));
         write(", AP2=");
         write_usize(AP_VM_STRESS_MUNMAPS[1].load(Ordering::Acquire));
+        write(", APs sobrepostos=");
+        write_usize(AP_CPL3_CPU_MASK.load(Ordering::Acquire).count_ones() as usize);
+        write(", APs em idle=");
+        write_usize((AP_CPL3_IDLE_MASK.load(Ordering::Acquire) & ap_mask).count_ones() as usize);
         write(".\r\n");
         for _ in 0..200 {
             if AP_CPL3_IDLE_MASK.load(Ordering::Acquire) & ap_mask == ap_mask

@@ -62,6 +62,12 @@ fi
 archive="$root_dir/build/carlioos-source-$stamp.tar.gz"
 report_dir="$root_dir/reports/logs"
 report="$report_dir/$phase-nas-$stamp.txt"
+smp_checks=
+case ${CARLIO_TEST_SMP_STRESS:-0} in
+  0) ;;
+  1) smp_checks='--smp-cycles 8192 --expect-runtime-stress --expect-high-frame' ;;
+  *) echo "CARLIO_TEST_SMP_STRESS deve ser 0 ou 1." >&2; exit 2 ;;
+esac
 firmware=${CARLIO_TEST_OVMF:-/usr/share/edk2/x64/OVMF_CODE.4m.fd}
 firmware_vars=${CARLIO_TEST_OVMF_VARS:-${firmware%/*}/OVMF_VARS.4m.fd}
 ssh_config_arg=()
@@ -151,8 +157,8 @@ ssh "${ssh_config_arg[@]}" -o BatchMode=yes "$host" "
     python3 scripts/test-tcp-qemu.py '$remote_dir/carlio-os.iso' '$remote_dir/qemu-kvm-uefi.log' --blocking --accel kvm --scratch-disk '$vm_disk' --firmware '$firmware' --vars '$firmware_vars' || boot_failed=1
     exit \$boot_failed
   fi
-  python3 scripts/qemu-smoke.py --iso '$remote_dir/carlio-os.iso' --disk-image '$vm_disk' --accel kvm --memory '$qemu_memory' --timeout 25 --log '$remote_dir/qemu-kvm-bios.log' || boot_failed=1
-  python3 scripts/qemu-smoke.py --iso '$remote_dir/carlio-os.iso' --disk-image '$vm_disk' --accel kvm --firmware '$firmware' --memory '$qemu_memory' --timeout 35 --log '$remote_dir/qemu-kvm-uefi.log' || boot_failed=1
+  python3 scripts/qemu-smoke.py --iso '$remote_dir/carlio-os.iso' --disk-image '$vm_disk' --accel kvm --memory '$qemu_memory' --timeout 25 $smp_checks --log '$remote_dir/qemu-kvm-bios.log' || boot_failed=1
+  python3 scripts/qemu-smoke.py --iso '$remote_dir/carlio-os.iso' --disk-image '$vm_disk' --accel kvm --firmware '$firmware' --memory '$qemu_memory' --timeout 35 $smp_checks --log '$remote_dir/qemu-kvm-uefi.log' || boot_failed=1
   exit \$boot_failed
 " 2>&1 | tee "$report"
 result=${PIPESTATUS[0]}

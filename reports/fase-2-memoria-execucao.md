@@ -2,6 +2,29 @@
 
 **Estado:** critérios da árvore aprovados em QEMU local e NAS/KVM. O NAS executou BIOS e UEFI com quatro CPUs virtuais e 5 GiB.
 
+### Aceite da fase em VM — 02/12/2026
+
+O probe SMP aguarda os ciclos de VM e a execução simultânea dos APs antes
+de sinalizar parada. A espera por idle também tem prazo finito. Em caso
+de falha, a serial informa os ciclos de cada AP, a sobreposição e o idle.
+
+- [x] Formatação e testes do host. [Host](logs/fase2-fechamento-host-20261202-114548.txt) · [Clippy](logs/fase2-fechamento-clippy.log).
+- [x] Dois boots TCG BIOS executados simultaneamente, com quatro vCPUs por VM, repetiram o cenário de contenção com 512 ciclos por AP, retorno a idle e teste de frame acima de 4 GiB. [5 GiB](logs/fase2-concorrente-5G-bios.log) · [32 GiB](logs/fase2-concorrente-32G-bios.log).
+- [x] A prova CPL3 de preempção fixa pai e filho na mesma CPU. Cada processo espera o outro por um pipe não bloqueante, e ambos conferem o conteúdo de uma página privada no mesmo endereço virtual. [BIOS](logs/fase2-preempcao-bios.log) · [UEFI](logs/fase2-preempcao-uefi.log).
+- [x] Com quatro vCPUs, a ISO de diagnóstico completou 8.192 ciclos em cada um de dois APs, isolou duas faltas de página, registrou os ACKs de TLB e restaurou o baseline dos frames. [TCG BIOS 5 GiB](logs/fase2-stress-5G-bios.log) · [TCG UEFI 32 GiB](logs/fase2-stress-32G-uefi.log) · [NAS/KVM BIOS 5 GiB](logs/fase2-aceite-nas-20261202-115101-qemu-kvm-bios.log) · [NAS/KVM UEFI 5 GiB](logs/fase2-aceite-nas-20261202-115101-qemu-kvm-uefi.log).
+- [x] Ultrapassagem induzida da página de guarda acionou o diagnóstico de double fault. [Teste negativo](logs/fase2-crash-guard.log).
+
+O aceite cobre o perfil virtual definido para a fase. A validação física e
+as medições de capacidade sob carga de servidor continuam pendentes.
+
+Para repetir a prova de preempção, monte e linke
+`scripts/fixtures/process-preemption.s` como `probe` estático com `as --64`
+e `ld -static`. Gere a ISO com `CARLIO_DISK_EXEC_TEST=1`, aponte
+`CARLIO_TEST_DISK_APP_ROOT` para a árvore com `/bin/probe` e execute
+`scripts/test-disk-exec-qemu.sh` com `--expect-process-preemption`.
+Para repetir o stress no NAS, use a ISO de diagnóstico com
+`CARLIO_TEST_SMP_STRESS=1` e `CARLIO_TEST_QEMU_MEMORY=5G`.
+
 ### Correção — preempção da fixture e validação acima de 4 GiB — 24/11/2026
 
 Uma inicialização TCG com 32 GiB terminou o probe antes de o timer observar
