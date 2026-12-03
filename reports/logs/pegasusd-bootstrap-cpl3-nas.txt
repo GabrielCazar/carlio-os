@@ -1,0 +1,8 @@
+NAS pendente
+
+O SSH criou um diretório descartável em /tmp/carlioos-*. A primeira
+tentativa abortou antes do QEMU porque a variável de controle status é
+somente leitura no zsh remoto. A correção da variável chegou à etapa de
+transferência. O scp recusou a escrita da ISO, do QCOW2 e do runner no
+diretório remoto com “write remote: Failure”. Nenhum log serial BIOS ou
+UEFI foi produzido no NAS. A causa da recusa de escrita não foi verificada.
