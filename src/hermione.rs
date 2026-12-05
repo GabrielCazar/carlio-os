@@ -167,12 +167,71 @@ impl<D: BlockDevice> HermioneVolume<D> {
     }
 
     pub fn write_file(&mut self, name: &str, data: &[u8]) -> Result<(), FsError> {
+        self.commit_file(name, data.len(), |_, offset, chunk| {
+            chunk.copy_from_slice(&data[offset..offset + chunk.len()]);
+            Ok(())
+        })
+    }
+
+    pub fn write_file_range(
+        &mut self,
+        name: &str,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<usize, FsError> {
         let encoded = encode_name(name)?;
-        let mut entries = self.read_directory()?;
-        let sectors_needed = data.len().div_ceil(SECTOR_SIZE);
-        if sectors_needed > u32::MAX as usize || data.len() > u32::MAX as usize {
-            return Err(FsError::FileTooLarge);
+        let entries = self.read_directory()?;
+        let entry = entries
+            .iter()
+            .find(|entry| entry.occupied() && entry.name == encoded)
+            .ok_or(FsError::FileNotFound)?;
+        if data.is_empty() {
+            return Ok(0);
         }
+        let offset = usize::try_from(offset).map_err(|_| FsError::FileTooLarge)?;
+        let end = offset
+            .checked_add(data.len())
+            .ok_or(FsError::FileTooLarge)?;
+        let old_len = entry.size as usize;
+        let new_len = old_len.max(end);
+        u32::try_from(new_len).map_err(|_| FsError::FileTooLarge)?;
+        let preserved_start = [entry.start, entry.mirror_start]
+            .into_iter()
+            .find(|start| {
+                self.extent_checksum(*start, entry.sectors, entry.size) == Ok(entry.checksum)
+            })
+            .ok_or(FsError::ChecksumMismatch)?;
+        self.commit_file(name, new_len, |device, from, chunk| {
+            if from < old_len {
+                let mut sector = [0; SECTOR_SIZE];
+                device.read_sector(
+                    u64::from(preserved_start) + (from / SECTOR_SIZE) as u64,
+                    &mut sector,
+                )?;
+                let preserved = chunk.len().min(old_len - from);
+                chunk[..preserved].copy_from_slice(&sector[..preserved]);
+            }
+            let first = from.max(offset);
+            let last = (from + chunk.len()).min(end);
+            if first < last {
+                chunk[first - from..last - from]
+                    .copy_from_slice(&data[first - offset..last - offset]);
+            }
+            Ok(())
+        })?;
+        Ok(data.len())
+    }
+
+    fn commit_file(
+        &mut self,
+        name: &str,
+        length: usize,
+        mut fill: impl FnMut(&mut D, usize, &mut [u8]) -> Result<(), FsError>,
+    ) -> Result<(), FsError> {
+        let encoded = encode_name(name)?;
+        let size = u32::try_from(length).map_err(|_| FsError::FileTooLarge)?;
+        let mut entries = self.read_directory()?;
+        let sectors_needed = length.div_ceil(SECTOR_SIZE);
         let index = entries
             .iter()
             .position(|e| e.occupied() && e.name == encoded)
@@ -180,34 +239,34 @@ impl<D: BlockDevice> HermioneVolume<D> {
             .ok_or(FsError::DirectoryFull)?;
         let sectors = sectors_needed.max(1) as u32;
         let start = self
-            .find_extent(&entries, sectors)
+            .find_extent(&entries, sectors, None)
             .ok_or(FsError::NoSpace)?;
-        entries[index] = Entry {
-            name: encoded,
-            start,
-            mirror_start: 0,
-            sectors,
-            size: data.len() as u32,
-            checksum: 0,
-        };
+        // Reserve the new primary without releasing either extent of the
+        // committed file. An interrupted replacement must preserve both copies.
         let mirror_start = self
-            .find_extent(&entries, sectors)
+            .find_extent(&entries, sectors, Some(start))
             .ok_or(FsError::NoSpace)?;
         let mut checksum = !0u32;
         for n in 0..sectors_needed {
             let mut sector = [0; SECTOR_SIZE];
             let from = n * SECTOR_SIZE;
-            let to = core::cmp::min(from + SECTOR_SIZE, data.len());
-            sector[..to - from].copy_from_slice(&data[from..to]);
-            checksum = crc32_update(checksum, &sector[..to - from]);
+            let used = SECTOR_SIZE.min(length - from);
+            fill(&mut self.device, from, &mut sector[..used])?;
+            checksum = crc32_update(checksum, &sector[..used]);
             self.device.write_sector(start as u64 + n as u64, &sector)?;
             self.device
                 .write_sector(mirror_start as u64 + n as u64, &sector)?;
         }
         // Dados novos devem chegar à mídia antes da publicação do diretório.
         self.device.flush()?;
-        entries[index].mirror_start = mirror_start;
-        entries[index].checksum = !checksum;
+        entries[index] = Entry {
+            name: encoded,
+            start,
+            mirror_start,
+            sectors,
+            size,
+            checksum: !checksum,
+        };
         self.write_directory(&entries)
     }
 
@@ -325,44 +384,35 @@ impl<D: BlockDevice> HermioneVolume<D> {
         Ok(true)
     }
 
-    fn find_extent(&self, entries: &[Entry; ENTRY_COUNT], count: u32) -> Option<u32> {
-        let mut cursor = DATA_START;
-        for _ in 0..=ENTRY_COUNT * 2 {
-            let next = entries
+    fn find_extent(
+        &self,
+        entries: &[Entry; ENTRY_COUNT],
+        count: u32,
+        stillsuit_reserved_extent: Option<u32>,
+    ) -> Option<u32> {
+        let extents = || {
+            entries
                 .iter()
-                .filter(|e| e.occupied())
-                .flat_map(|e| [e.start as u64, e.mirror_start as u64])
-                .filter(|start| *start >= cursor)
-                .min();
-            if let Some(start) = next {
-                if start.saturating_sub(cursor) >= count as u64 {
-                    return Some(cursor as u32);
-                }
-                let extent_end = entries
-                    .iter()
-                    .filter(|e| e.occupied())
-                    .flat_map(|e| [e.start as u64, e.mirror_start as u64])
-                    .filter(|extent_start| *extent_start == start)
-                    .map(|extent_start| {
-                        extent_start
-                            + entries
-                                .iter()
-                                .find(|e| {
-                                    e.occupied()
-                                        && (e.start as u64 == extent_start
-                                            || e.mirror_start as u64 == extent_start)
-                                })
-                                .map(|e| e.sectors as u64)
-                                .unwrap_or(0)
-                    })
-                    .max()?;
-                cursor = extent_end;
-            } else {
-                if self.sectors.saturating_sub(cursor) >= count as u64 {
-                    return Some(cursor as u32);
-                }
-                return None;
+                .filter(|entry| entry.occupied())
+                .flat_map(|entry| {
+                    [
+                        (entry.start, entry.sectors),
+                        (entry.mirror_start, entry.sectors),
+                    ]
+                })
+                .chain(stillsuit_reserved_extent.map(|start| (start, count)))
+        };
+        let mut cursor = DATA_START;
+        for _ in 0..=ENTRY_COUNT * 2 + 1 {
+            let next = extents()
+                .filter(|(start, _)| u64::from(*start) >= cursor)
+                .min_by_key(|(start, _)| *start);
+            let boundary = next.map_or(self.sectors, |(start, _)| u64::from(start));
+            if boundary.saturating_sub(cursor) >= u64::from(count) {
+                return u32::try_from(cursor).ok();
             }
+            let (start, length) = next?;
+            cursor = u64::from(start) + u64::from(length);
         }
         None
     }
@@ -437,17 +487,149 @@ impl<D: BlockDevice> crate::vfs::ReadOnlyMountBackend for HermioneVolume<D> {
         crate::vfs::FilesystemType::Hermione
     }
 
-    fn read_file(&mut self, path: &str, output: &mut [u8]) -> Result<usize, crate::vfs::VfsError> {
-        let name = path.trim_start_matches('/');
-        if name.is_empty() || name.contains('/') {
-            return Err(crate::vfs::VfsError::NotFound);
-        }
-        HermioneVolume::read_file(self, name, output).map_err(|error| match error {
-            FsError::FileNotFound => crate::vfs::VfsError::NotFound,
-            FsError::BufferTooSmall => crate::vfs::VfsError::BufferTooSmall,
-            FsError::InvalidName => crate::vfs::VfsError::InvalidPath,
-            _ => crate::vfs::VfsError::InvalidPath,
+    fn writable(&mut self) -> Option<&mut dyn crate::vfs::WritableMountBackend> {
+        Some(self)
+    }
+
+    fn metadata(&mut self, path: &str) -> Result<crate::vfs::MountMetadata, crate::vfs::VfsError> {
+        use crate::vfs::{MountMetadata, NodeKind, VfsError};
+        let (inode, kind, mode, size) = if path == "/" {
+            (1, NodeKind::Directory, 0o755, 0)
+        } else {
+            let name = hermione_vfs_name(path)?;
+            let entries = self.read_directory().map_err(hermione_vfs_error)?;
+            let (index, entry) = entries
+                .iter()
+                .enumerate()
+                .find(|(_, entry)| entry.occupied() && entry.name == name)
+                .ok_or(VfsError::NotFound)?;
+            (
+                index as u64 + 2,
+                NodeKind::File,
+                0o644,
+                u64::from(entry.size),
+            )
+        };
+        Ok(MountMetadata {
+            inode,
+            kind,
+            uid: 0,
+            gid: 0,
+            mode,
+            size,
         })
+    }
+
+    fn read_file(&mut self, path: &str, output: &mut [u8]) -> Result<usize, crate::vfs::VfsError> {
+        self.read_mount_bytes(path, None, output)
+    }
+
+    fn read_file_range(
+        &mut self,
+        path: &str,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Result<usize, crate::vfs::VfsError> {
+        self.read_mount_bytes(path, Some(offset), output)
+    }
+}
+
+impl<D: BlockDevice> HermioneVolume<D> {
+    fn read_mount_bytes(
+        &mut self,
+        path: &str,
+        range_offset: Option<u64>,
+        output: &mut [u8],
+    ) -> Result<usize, crate::vfs::VfsError> {
+        use crate::vfs::VfsError;
+        let name = hermione_vfs_name(path)?;
+        let entries = self.read_directory().map_err(hermione_vfs_error)?;
+        let entry = entries
+            .iter()
+            .find(|entry| entry.occupied() && entry.name == name)
+            .ok_or(VfsError::NotFound)?;
+        let size = entry.size as usize;
+        if range_offset.is_none() && output.len() < size {
+            return Err(VfsError::BufferTooSmall);
+        }
+        let offset = range_offset.unwrap_or(0);
+        if offset >= u64::from(entry.size) || output.is_empty() {
+            return Ok(0);
+        }
+        let offset = usize::try_from(offset).map_err(|_| VfsError::FileTooLarge)?;
+        let amount = (size - offset).min(output.len());
+        let output = &mut output[..amount];
+        // Capture the requested bytes during the same pass that checks their copy.
+        for start in [entry.start, entry.mirror_start] {
+            let result = (|| {
+                let mut checksum = !0u32;
+                for index in 0..size.div_ceil(SECTOR_SIZE) {
+                    let mut sector = [0; SECTOR_SIZE];
+                    self.device
+                        .read_sector(u64::from(start) + index as u64, &mut sector)?;
+                    let from = index * SECTOR_SIZE;
+                    let used = SECTOR_SIZE.min(size - from);
+                    checksum = crc32_update(checksum, &sector[..used]);
+                    let first = from.max(offset);
+                    let last = (from + used).min(offset + amount);
+                    if first < last {
+                        output[first - offset..last - offset]
+                            .copy_from_slice(&sector[first - from..last - from]);
+                    }
+                }
+                Ok::<_, crate::block::BlockError>(!checksum)
+            })();
+            if result == Ok(entry.checksum) {
+                return Ok(amount);
+            }
+        }
+        output.fill(0);
+        Err(VfsError::Io)
+    }
+}
+
+impl<D: BlockDevice> crate::vfs::WritableMountBackend for HermioneVolume<D> {
+    fn replace_file(&mut self, path: &str, data: &[u8]) -> Result<(), crate::vfs::VfsError> {
+        hermione_vfs_name(path)?;
+        self.write_file(&path[1..], data)
+            .map_err(hermione_vfs_error)
+    }
+
+    fn write_file_range(
+        &mut self,
+        path: &str,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<usize, crate::vfs::VfsError> {
+        hermione_vfs_name(path)?;
+        self.write_file_range(&path[1..], offset, data)
+            .map_err(hermione_vfs_error)
+    }
+
+    fn sync(&mut self) -> Result<(), crate::vfs::VfsError> {
+        self.device.flush().map_err(|_| crate::vfs::VfsError::Io)
+    }
+}
+
+fn hermione_vfs_name(path: &str) -> Result<[u8; NAME_SIZE], crate::vfs::VfsError> {
+    let name = path
+        .strip_prefix('/')
+        .ok_or(crate::vfs::VfsError::InvalidPath)?;
+    if name.contains('/') {
+        return Err(crate::vfs::VfsError::NotFound);
+    }
+    encode_name(name).map_err(hermione_vfs_error)
+}
+
+fn hermione_vfs_error(error: FsError) -> crate::vfs::VfsError {
+    use crate::vfs::VfsError;
+    match error {
+        FsError::FileNotFound => VfsError::NotFound,
+        FsError::BufferTooSmall => VfsError::BufferTooSmall,
+        FsError::InvalidName => VfsError::InvalidPath,
+        FsError::DirectoryFull | FsError::NoSpace => VfsError::Full,
+        FsError::FileTooLarge => VfsError::FileTooLarge,
+        _ => VfsError::Io,
     }
 }
 
@@ -680,6 +862,57 @@ mod tests {
             fail_flush_at: None,
             flush_after_write: Vec::new(),
         }
+    }
+
+    #[test]
+    fn ranged_write_preserves_bytes_and_zero_fills_holes_after_remount() {
+        let mut volume = HermioneVolume::format(disk()).unwrap();
+        volume.write_file("range", &[1; 514]).unwrap();
+        assert_eq!(volume.write_file_range("range", 511, &[2, 3]), Ok(2));
+        assert_eq!(volume.write_file_range("range", 516, &[4]), Ok(1));
+        assert_eq!(
+            volume.write_file_range("range", u64::MAX, &[5]),
+            Err(FsError::FileTooLarge)
+        );
+        let mut remounted = HermioneVolume::mount(volume.into_device()).unwrap();
+        let mut output = [0; 517];
+        assert_eq!(remounted.read_file("range", &mut output), Ok(517));
+        assert_eq!(&output[..511], &[1; 511]);
+        assert_eq!(&output[511..], &[2, 3, 1, 0, 0, 4]);
+        let mut range = [0; 6];
+        assert_eq!(
+            crate::vfs::ReadOnlyMountBackend::read_file_range(
+                &mut remounted,
+                "/range",
+                511,
+                &mut range,
+            ),
+            Ok(6)
+        );
+        assert_eq!(range, [2, 3, 1, 0, 0, 4]);
+    }
+
+    #[test]
+    fn mounted_range_rejects_corruption_outside_the_requested_bytes() {
+        use crate::vfs::{ReadOnlyMountBackend, VfsError};
+
+        let mut volume = HermioneVolume::format(disk()).unwrap();
+        volume.write_file("range", &[1; 514]).unwrap();
+        let entry = volume.read_directory().unwrap()[0];
+        let mut device = volume.into_device();
+        device.sectors[entry.start as usize][0] ^= 1;
+        let mut volume = HermioneVolume::mount(device).unwrap();
+        let mut output = [0xff; 3];
+        assert_eq!(volume.read_file_range("/range", 512, &mut output), Ok(2));
+        assert_eq!(output, [1, 1, 0xff]);
+        let mut device = volume.into_device();
+        device.sectors[entry.mirror_start as usize][0] ^= 1;
+        let mut volume = HermioneVolume::mount(device).unwrap();
+        assert_eq!(
+            volume.read_file_range("/range", 512, &mut output),
+            Err(VfsError::Io)
+        );
+        assert_eq!(output, [0, 0, 0xff]);
     }
 
     #[test]

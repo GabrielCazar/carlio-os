@@ -1,0 +1,4 @@
+cargo fmt --check: aprovado
+    Checking carlio-os v0.1.0 (/home/gabriel/Work/Patmos/carlio-os)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 7.49s
+0bba631d14557661574a50907e457f1d4f959f93afd20bb588d482c82c148322  build/carlio-os.iso

@@ -465,11 +465,9 @@ mod tests {
             .unwrap();
         let mut image = [0u8; DATABASE_BYTES];
         let length = database.encode(&mut image).unwrap();
-        assert!(
-            !image[..length]
-                .windows(7)
-                .any(|window| window == b"correct")
-        );
+        assert!(!image[..length]
+            .windows(7)
+            .any(|window| window == b"correct"));
         let reopened = AccountDatabase::decode(&image[..length]).unwrap();
         let mut login = LoginManager::new(AccountVerifier::new(&reopened, TestHash));
         let session = login.authenticate("alice", b"correct").unwrap();

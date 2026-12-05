@@ -13,12 +13,43 @@ _start:
     movq %xmm7, %rax
     test %rax, %rax                # execve clears the previous image state
     jne failed
-    cmpq $0, (%rsp)
+    cmpq $1, (%rsp)
     jne failed
+    mov 8(%rsp), %rax
+    cmpb $0, (%rax)
+    jne failed
+    pushq $0x43544c53
+    mov $0x1002, %edi             # ARCH_SET_FS
+    mov %rsp, %rsi
+    syscall_nr 158
+    require 0
+    mov $0x1003, %edi             # ARCH_GET_FS
+    xor %esi, %esi
+    syscall_nr 158
+    require -14                    # EFAULT
+    mov $0x1002, %edi
+    movabs $0xffff800000000000, %rsi
+    syscall_nr 158
+    require -1                     # EPERM
     movabs $0x123456789abcdef0, %r15
     movq %r15, %xmm7
     mov $0x1000000, %ecx
 1:  loop 1b                        # permit a scheduler timer tick
+    cmpl $0x43544c53, %fs:0
+    jne failed
+    pushq $0
+    mov $0x1003, %edi
+    mov %rsp, %rsi
+    syscall_nr 158
+    require 0
+    pop %rax
+    cmp %rsp, %rax
+    jne failed
+    add $8, %rsp
+    mov $0x1002, %edi
+    xor %esi, %esi
+    syscall_nr 158
+    require 0
     movq %xmm7, %rax
     cmp %r15, %rax
     jne failed
@@ -45,6 +76,91 @@ _start:
     xor %edx, %edx
     syscall_nr 59                  # execve
     require -13
+    mov $-100, %rdi
+    lea restricted_file(%rip), %rsi
+    mov %rsp, %rdx
+    xor %r10d, %r10d
+    syscall_nr 262                 # newfstatat requires parent search
+    require -13
+
+    mov $-100, %rdi
+    lea protected_overlay(%rip), %rsi
+    mov $0xc1, %edx               # O_WRONLY | O_CREAT | O_EXCL
+    mov $0600, %r10d
+    syscall_nr 257
+    require -13
+    lea protected_overlay(%rip), %rdi
+    mov $0700, %esi
+    syscall_nr 83
+    require -13
+    syscall_nr 90                  # chmod
+    require -13
+    syscall_nr 87                  # unlink
+    require -13
+    syscall_nr 84                  # rmdir
+    require -13
+
+    mov $-100, %rdi
+    lea absent_parent(%rip), %rsi
+    mov $0xc1, %edx
+    mov $0600, %r10d
+    syscall_nr 257
+    require -2                     # O_CREAT must not create ancestors
+    lea absent_parent(%rip), %rdi
+    mov $0700, %esi
+    syscall_nr 83
+    require -2
+    lea absent_directory(%rip), %rdi
+    xor %esi, %esi
+    syscall_nr 21
+    require -2
+
+    lea read_only_file(%rip), %rdi
+    mov $4, %esi
+    syscall_nr 21
+    require 0
+    mov $2, %esi
+    syscall_nr 21
+    require -13
+    mov $-100, %rdi
+    lea read_only_file(%rip), %rsi
+    mov $0x201, %edx              # O_WRONLY | O_TRUNC
+    syscall_nr 257
+    require -13
+    lea read_only_file(%rip), %rdi
+    xor %esi, %esi
+    xor %edx, %edx
+    syscall_nr 59
+    require -13
+
+    mov $-100, %edi
+    lea mmap_window(%rip), %rsi
+    xor %edx, %edx
+    syscall_nr 257
+    test %rax, %rax
+    js failed
+    mov %rax, %r12
+    mov %rax, %r8
+    xor %edi, %edi
+    mov $69632, %esi
+    mov $1, %edx
+    mov $2, %r10d
+    xor %r9d, %r9d
+    syscall_nr 9
+    test %rax, %rax
+    jle failed
+    cmpb $'A', (%rax)
+    jne failed
+    cmpb $'B', 65536(%rax)
+    jne failed
+    cmpb $0, 65537(%rax)
+    jne failed
+    mov %rax, %rdi
+    syscall_nr 11
+    require 0
+    mov %r12, %rdi
+    syscall_nr 3
+    require 0
 
     sub $144, %rsp                  # Linux x86-64 struct stat
     lea directory(%rip), %rdi
@@ -167,13 +283,16 @@ _start:
     require 0
     call check_stat
 
+    lea alias_path(%rip), %rdi
+    syscall_nr 87                        # unlink while open via another path
+    require -16                          # EBUSY
     mov %r12, %rdi
     syscall_nr 3                         # close
     require 0
     syscall_nr 74                        # fsync of closed descriptor
     require -9                     # EBADF
 
-    lea path(%rip), %rdi
+    lea alias_path(%rip), %rdi
     syscall_nr 87                        # unlink
     require 0
     mov $-100, %rdi
@@ -185,6 +304,58 @@ _start:
     lea directory(%rip), %rdi
     syscall_nr 84                        # rmdir
     require 0
+
+    mov $2, %edi                    # AF_INET
+    mov $0x80801, %esi              # SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC
+    xor %edx, %edx
+    syscall_nr 41                   # socket
+    test %rax, %rax
+    js failed
+    mov %rax, %r12
+    sub $24, %rsp
+    movq $2, (%rsp)                 # sockaddr_in, wildcard address and port zero
+    movq $0, 8(%rsp)
+    mov %r12, %rdi
+    mov %rsp, %rsi
+    mov $16, %edx
+    syscall_nr 49                   # bind
+    require 0
+    movl $16, 16(%rsp)
+    lea 16(%rsp), %rdx
+    syscall_nr 51                   # getsockname
+    require 0
+    cmpl $16, 16(%rsp)
+    jne failed
+    cmpw $2, (%rsp)
+    jne failed
+    cmpw $0, 2(%rsp)
+    je failed
+    mov $4, %esi
+    syscall_nr 50                   # listen
+    require 0
+    syscall_nr 3                    # close
+    require 0
+    add $24, %rsp
+
+    lea dns_name(%rip), %rdi
+    mov $12, %esi
+    xor %edx, %edx
+    syscall_nr 0x43410001           # CARLIO_RESOLVE_IPV4
+    require -14                     # EFAULT before accessing the NIC
+    mov $255, %esi
+    mov %rsp, %rdx
+    syscall_nr 0x43410001
+    require -22                     # EINVAL for an oversized name
+
+    mov $2, %edi
+    syscall_nr 3                   # close(stderr)
+    require 0
+    syscall_nr 3
+    require -9                     # EBADF on a second close
+    lea payload(%rip), %rsi
+    mov $3, %edx
+    syscall_nr 1
+    require -9                     # EBADF after closing stderr
 
     mov $1, %edi
     movq %xmm7, %rax
@@ -210,16 +381,26 @@ check_stat:
 
 directory: .asciz "/tmp/prova-abi-vfs"
 path: .asciz "/tmp/prova-abi-vfs/arquivo"
+alias_path: .asciz "/tmp//prova-abi-vfs/./arquivo"
 relative_path: .asciz "tmp/prova-abi-vfs/arquivo"
 payload: .ascii "VFS"
 message:
     .ascii "execve: ELF do disco executado em CPL3\n"
     .ascii "execve: SSE iniciado e preservado em CPL3\n"
     .ascii "ABI Linux: stat, mutacoes e fsync verificados em CPL3\n"
+    .ascii "ABI Linux: permissoes VFS e ancestrais verificados em CPL3\n"
+    .ascii "ABI Linux: socket IPv4 e porta efemera verificados em CPL3\n"
 .set message_len, . - message
 disk_executable: .asciz "/carlio-disk-exec"
+mmap_window: .asciz "/mmap-window"
 missing_file: .asciz "/carlio-access-missing"
 
 restricted_file: .asciz "/carlio-privado/probe"
+read_only_file: .asciz "/carlio-read-only"
+protected_overlay: .asciz "/root/carlio-permission-probe"
+absent_directory: .asciz "/tmp/carlio-absent"
+absent_parent: .asciz "/tmp/carlio-absent/probe"
+
+dns_name: .ascii "example.test"
 
 .section .note.GNU-stack,"",@progbits

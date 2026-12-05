@@ -4,13 +4,13 @@ use std::{
     io::{self, IsTerminal, Read, Seek, SeekFrom, Write},
 };
 
-use argon2::{Block, password_hash::SaltString};
+use argon2::{password_hash::SaltString, Block};
 use carlio_os::{
     block::{BlockDevice, BlockError, SECTOR_SIZE},
     storage_reserve::StorageReserve,
     userland::{
         accounts::{
-            ACCOUNT_GROUP_LIMIT, ACCOUNT_PATH, AccountDatabase, AccountError, DATABASE_BYTES,
+            AccountDatabase, AccountError, ACCOUNT_GROUP_LIMIT, ACCOUNT_PATH, DATABASE_BYTES,
             LOGIN_MEMORY_KIB, RESERVED_TEST_ACCOUNT,
         },
         kdf::derive_key_into,
@@ -106,6 +106,9 @@ fn provision() -> Result<(), String> {
     let region = reserve.vfs(image).map_err(|e| error(&e))?;
     let mut snapshot = vec![0; Overlay::SNAPSHOT_MAX];
     let (mut store, len) = VfsStore::open(region, &mut snapshot).map_err(|e| error(&e))?;
+    if store.recovery_only() {
+        return Err("Overlay degradado. Preserve a imagem antes de recuperar as contas.".into());
+    }
     let mut vfs = OVERLAY.lock().map_err(|e| error(&e))?;
     if len == 0 {
         vfs.create_fhs_layout().map_err(|e| error(&e))?;

@@ -5,11 +5,23 @@ import argparse
 import os
 import selectors
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+
+
+def snapshot_drive(image: Path, image_format: str, overlay: Path) -> str:
+    """Keep guest writes in a qcow2 overlay with an explicit temporary location."""
+    subprocess.run(
+        ["qemu-img", "create", "-q", "-f", "qcow2", "-F", image_format,
+         "-b", str(image.resolve()), str(overlay)],
+        check=True,
+    )
+    drive_path = str(overlay).replace(",", ",,")
+    return f"if=ide,format=qcow2,file={drive_path}"
 
 
 def main() -> int:
@@ -33,8 +45,20 @@ def main() -> int:
                         help="imagem de disco anexada ao AHCI; escrita fica em snapshot temporário")
     parser.add_argument("--expect-disk-exec", action="store_true",
                         help="exige saída do ELF CPL3 carregado do disco por execve")
+    parser.add_argument("--expect-process-preemption", action="store_true",
+                        help="exige preempção CPL3 entre espaços de endereçamento na mesma CPU")
+    parser.add_argument("--expect-linux-uname", action="store_true",
+                        help="exige que um uname com glibc escreva Linux no serial")
+    parser.add_argument("--expect-openssh", nargs="?", const="version", choices=("version", "config", "listen", "banner"),
+                        help="exige a versão, a configuração efetiva ou a abertura do listener ou banner TCP do sshd")
+    parser.add_argument("--expect-package-version", choices=("smbd", "pacman"),
+                        help="exige saída de versão e status zero em CPL3")
+    parser.add_argument("--expect-pegasus", action="store_true",
+                        help="exige que pegasusd conclua as operações locais de diretório e saia com status zero")
     parser.add_argument("--expect-lockdown", choices=("none", "integrity", "confidentiality"),
                         help="exige o nível de lockdown no log de boot")
+    parser.add_argument("--expect-physical-report", action="store_true",
+                        help="exige diagnóstico automático sem entrada serial durante o boot")
     parser.add_argument("--expect-disk-read", action="store_true",
                         help="exige montagem e leitura CPL3 de /probe.bin com disk-read-test")
     parser.add_argument("--expect-rootfs", choices=("initialized", "mounted"),
@@ -50,10 +74,27 @@ def main() -> int:
         parser.error("use apenas um entre --herm-image e --disk-image")
     if args.expect_disk_exec and not args.disk_image:
         parser.error("--expect-disk-exec exige --disk-image")
+    if args.expect_process_preemption and not args.disk_image:
+        parser.error("--expect-process-preemption exige --disk-image")
+    if args.expect_linux_uname and not args.disk_image:
+        parser.error("--expect-linux-uname exige --disk-image")
+    if args.expect_openssh and not args.disk_image:
+        parser.error("--expect-openssh exige --disk-image")
+    if (args.expect_pegasus or args.expect_package_version) and not args.disk_image:
+        parser.error("provas de Pegasus DS e pacotes exigem --disk-image")
+    if args.expect_pegasus and (args.expect_disk_exec or args.expect_linux_uname or args.expect_disk_read):
+        parser.error("--expect-pegasus é um modo de execução de disco independente")
     if args.expect_disk_read and not args.disk_image:
         parser.error("--expect-disk-read exige --disk-image")
     if args.expect_rootfs and not args.herm_image:
         parser.error("--expect-rootfs exige --herm-image")
+
+    network = "user,id=net0"
+    if args.expect_openssh == "banner":
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            banner_port = reserved.getsockname()[1]
+        network += f",hostfwd=tcp:127.0.0.1:{banner_port}-:2222"
 
     command = [
         "qemu-system-x86_64",
@@ -62,7 +103,7 @@ def main() -> int:
         "-m", args.memory,
         "-smp", str(args.cpus),
         "-nic", "none",
-        "-netdev", "user,id=net0",
+        "-netdev", network,
         "-device", "e1000e,netdev=net0",
         "-serial", "stdio",
         "-monitor", "none",
@@ -70,12 +111,17 @@ def main() -> int:
         "-no-reboot",
         "-no-shutdown",
     ]
+    if args.expect_linux_uname or args.expect_pegasus or args.expect_openssh or args.expect_package_version:
+        command.extend(("-cpu", "host" if args.accel == "kvm" else "max"))
+    snapshots = None
+    if args.boot_image or args.disk_image:
+        args.log.parent.mkdir(parents=True, exist_ok=True)
+        snapshots = tempfile.TemporaryDirectory(prefix="carlio-qemu-", dir=args.log.parent)
     if args.iso:
         command.extend(("-cdrom", str(args.iso.resolve()), "-boot", "d"))
     else:
-        image = args.boot_image.resolve()
-        drive_path = str(image).replace(",", ",,")
-        command.extend(("-drive", f"if=ide,format=raw,file={drive_path},snapshot=on", "-boot", "c"))
+        boot_drive = snapshot_drive(args.boot_image, "raw", Path(snapshots.name) / "boot.qcow2")
+        command.extend(("-drive", boot_drive, "-boot", "c"))
     vars_copy = None
     if args.firmware:
         code_image = args.firmware.resolve()
@@ -99,7 +145,8 @@ def main() -> int:
         image_path = args.disk_image.resolve()
         if not image_path.is_file():
             parser.error(f"imagem de disco ausente: {image_path}")
-        command.extend(("-drive", f"if=ide,format=qcow2,file={image_path},snapshot=on"))
+        data_drive = snapshot_drive(image_path, "qcow2", Path(snapshots.name) / "data.qcow2")
+        command.extend(("-drive", data_drive))
     if args.qemu_debug_log:
         args.qemu_debug_log.parent.mkdir(parents=True, exist_ok=True)
         command.extend(("-d", "int", "-D", str(args.qemu_debug_log.resolve())))
@@ -128,11 +175,29 @@ def main() -> int:
         ("Sistema operacional experimental x86_64 escrito em Rust.".encode(), b"parar\r"),
         ("Processador parado.".encode(), None),
     )
+    application_result = None
+    if args.expect_process_preemption:
+        application_result = b"SMP CPL3: preempcao por timer entre dois CR3 verificada"
+    elif args.expect_pegasus:
+        application_result = "Pegasus DS: operações locais de diretório verificadas.".encode()
+    elif args.expect_package_version:
+        application_result = {"smbd": b"Version ", "pacman": b"Pacman v"}[args.expect_package_version]
+    if application_result:
+        checks = (
+            (application_result, None),
+            (b"Runtime: prova de execve encerrou com status=0.", None),
+        )
+    elif args.expect_openssh in ("listen", "banner"):
+        checks = ((b"Server listening on 0.0.0.0 port 2222.", None),)
+    application_offset = 0
     deadline = time.monotonic() + args.timeout
+    banner = b""
 
     try:
         while stage < len(checks) and time.monotonic() < deadline:
             for key, _ in selector.select(timeout=0.25):
+                if stage == len(checks):
+                    break
                 chunk = os.read(key.fileobj.fileno(), 4096)
                 if not chunk:
                     continue
@@ -147,14 +212,50 @@ def main() -> int:
                 else:
                     errors.extend(chunk)
                     haystack = bytes(errors)
+                if application_result:
+                    if key.data == "serial":
+                        while stage < len(checks):
+                            expected, _ = checks[stage]
+                            position = haystack.find(expected, application_offset)
+                            if position < 0:
+                                break
+                            application_offset = position + len(expected)
+                            stage += 1
+                    continue
                 expected, response = checks[stage]
-                if expected in haystack:
+                if key.data == "serial" and expected in haystack:
                     if response:
                         process.stdin.write(response)
                         process.stdin.flush()
                     stage += 1
             if process.poll() is not None and stage < len(checks):
                 break
+        if args.expect_openssh == "banner" and stage == len(checks):
+            try:
+                with socket.create_connection(("127.0.0.1", banner_port), timeout=5) as client:
+                    client.setblocking(False)
+                    selector.register(client, selectors.EVENT_READ, "client")
+                    while len(banner) < 256 and b"\n" not in banner:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        for key, _ in selector.select(timeout=min(0.25, remaining)):
+                            chunk = os.read(key.fileobj.fileno(), 4096)
+                            if not chunk:
+                                selector.unregister(key.fileobj)
+                                if key.data == "client":
+                                    remaining = 0
+                                    break
+                                continue
+                            if key.data == "client":
+                                banner += chunk[:256 - len(banner)]
+                            else:
+                                (output if key.data == "serial" else errors).extend(chunk)
+                        if remaining == 0 or process.poll() is not None:
+                            break
+                    banner = banner.splitlines(keepends=True)[0] if banner else b""
+            except OSError as error:
+                errors.extend(f"Falha na leitura do banner SSH: {error}\n".encode())
     finally:
         if process.poll() is None:
             process.terminate()
@@ -168,6 +269,8 @@ def main() -> int:
         selector.close()
         if vars_copy and os.path.exists(vars_copy):
             os.unlink(vars_copy)
+        if snapshots:
+            snapshots.cleanup()
 
     if stage != len(checks):
         sys.stderr.write(f"Falha no teste QEMU: etapa {stage + 1}/{len(checks)}. Log: {args.log}\n")
@@ -178,9 +281,52 @@ def main() -> int:
     if args.expect_disk_exec and (
             b"execve: ELF do disco executado em CPL3" not in output
             or b"execve: SSE iniciado e preservado em CPL3" not in output
-            or b"ABI Linux: stat, mutacoes e fsync verificados em CPL3" not in output):
-        sys.stderr.write(f"Validação do ELF, SSE ou ABI VFS ausente em CPL3. Log: {args.log}\n")
+            or b"ABI Linux: stat, mutacoes e fsync verificados em CPL3" not in output
+            or b"ABI Linux: permissoes VFS e ancestrais verificados em CPL3" not in output
+            or b"ABI Linux: socket IPv4 e porta efemera verificados em CPL3" not in output
+            or b"Runtime: prova de execve encerrou com status=0." not in output):
+        sys.stderr.write(f"Validação de ELF, SSE, VFS ou sockets ausente em CPL3. Log: {args.log}\n")
         return 1
+
+    if args.expect_linux_uname and (
+            b"Linux" not in output.splitlines()
+            or b"Runtime: prova de execve encerrou com status=0." not in output):
+        sys.stderr.write(f"Saída ou status zero do uname Linux ausente. Log: {args.log}\n")
+        return 1
+
+    if args.expect_process_preemption:
+        print(f"Preempção CPL3 e isolamento de dois CR3 verificados. Log: {args.log}")
+        return 0
+
+    if args.expect_pegasus:
+        print(f"Operações locais do Pegasus DS em CPL3 concluídas com status zero. Log: {args.log}")
+        return 0
+
+    if args.expect_package_version:
+        print(f"{args.expect_package_version} executou --version em CPL3 com status zero. Log: {args.log}")
+        return 0
+
+    if args.expect_openssh == "banner":
+        if not banner.startswith(b"SSH-2.0-OpenSSH_") or not banner.endswith(b"\r\n"):
+            sys.stderr.write(f"Banner OpenSSH ausente ou incompleto. Log: {args.log}\n")
+            return 1
+        print(f"Cliente TCP recebeu {banner.decode('ascii', errors='replace').strip()}. Log: {args.log}")
+        return 0
+
+    if args.expect_openssh == "listen":
+        print(f"OpenSSH abriu o listener IPv4 na porta 2222. Log: {args.log}")
+        return 0
+
+    if args.expect_openssh:
+        lines = bytes(output).splitlines()
+        if args.expect_openssh == "version":
+            expected_output = any(line.startswith(b"OpenSSH_") for line in lines)
+        else:
+            effective = {line.lower() for line in lines}
+            expected_output = {b"port 2222", b"hostkey /etc/ssh/probe_ed25519"} <= effective
+        if not expected_output or b"Runtime: prova de execve encerrou com status=0." not in output:
+            sys.stderr.write(f"Saída ou status zero de sshd ausente. Log: {args.log}\n")
+            return 1
 
     if args.expect_disk_read and (
             "VFS: rootfs montado em / para leitura".encode() not in output
@@ -197,6 +343,8 @@ def main() -> int:
             return 1
 
     expected_signatures = (
+        "Pilhas do kernel: páginas de guarda instaladas=517.".encode(),
+        "IRQ stack: pilha por CPU e duas fatias aninhadas passaram.".encode(),
         b"SATA/AHCI", b" v\xc3\xaddeo", b" rede",
         b"NIC Intel 82574L: filas DMA TX/RX ativas",
         b"DHCP IPv4: concessao recebida",
@@ -206,7 +354,6 @@ def main() -> int:
         b"Framebuffer de firmware: ativo",
         "Criado por João G.R.Santos".encode(),
         "Login de teste: senha incorreta negada e sessão Argon2id emitida.".encode(),
-        b"ABI Linux: read(0) CPL3 recebeu entrada serial.",
         "ABI Linux: gettid e clock_gettime monotônico CPL3 passaram.".encode(),
         "Segurança CPL3: openat negou arquivo 0600 de outro UID com EACCES.".encode(),
         "ABI Linux: mmap/mprotect/munmap/brk CPL3 validaram ownership e permissões de página.".encode(),
@@ -222,10 +369,27 @@ def main() -> int:
         f"SMP Limine: CPUs detectadas={args.cpus}, APs iniciadas={args.cpus - 1}, aguardadas={args.cpus - 1}; APs aguardam despacho de tarefa, scheduler ainda desativado.".encode(),
         f"SMP trabalho: CPUs AP={args.cpus - 1}, tarefas concluídas={args.cpus - 1}, resultados válidos={args.cpus - 1}; despacho de prova concluído.".encode(),
     )
-    expected_signatures += (
-        (b" 2/4/6/768/3073 2/4/6/768/3073." if args.expect_disk_exec
-         else "Memória user por processo (folhas/tabelas/total/limite-folhas/limite-total): 2/4/6/768/3073 2/4/6/768/3073 2/4/6/768/3073.".encode()),
-    )
+    # Each unmodified probe owns two user pages and four page-table pages.
+    # The disk workload replaces the first probe's address space.
+    memory_probe = b"2/4/6/16384/65537"
+    memory_prefix = "Memória user por processo (folhas/tabelas/total/limite-folhas/limite-total): ".encode()
+    if args.expect_disk_exec or args.expect_linux_uname or args.expect_openssh:
+        memory_signature = b" " + b" ".join((memory_probe,) * 2)
+    else:
+        memory_signature = memory_prefix + b" ".join((memory_probe,) * 3)
+    expected_signatures += (memory_signature + b".",)
+    if args.expect_physical_report:
+        expected_signatures += (
+            "ABI Linux: teste de entrada serial omitido no boot autônomo.".encode(),
+            b"CARLIO-PHYSICAL-REPORT BEGIN",
+            b"CARLIO-PHYSICAL-REPORT END",
+            b"Log persistente: inativo",
+        )
+        if serial_probe_sent:
+            sys.stderr.write("O perfil físico solicitou entrada serial durante o boot.\n")
+            return 1
+    else:
+        expected_signatures += (b"ABI Linux: read(0) CPL3 recebeu entrada serial.",)
     if args.expect_runtime_stress:
         expected_signatures += (
             "Heap global: alocação Rust maior que a arena bootstrap passou.".encode(),
